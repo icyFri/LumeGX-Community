@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: icy <370521347+icyFri@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 08:22:26 -0800
+Subject: [PATCH 2/9] Lighting: keep the exposure ceiling with the stand-in
+
+With the indirect light stand-in on, the 3 EV ceiling stepped back. Daylit
+rooms then ran 3 to 6 EV: sun patches blew out flat white and a veil hung
+toward the windows (RX 5700 XT, Jason's house in daylight). With both on,
+the bound is held to 3, the patches keep the window's shape and the veil
+is gone. LARP_EXPOSURE_CEILING=off gives the earlier behaviour.
+---
+ CHANGELOG.md                    | 3 ++-
+ crates/larp-gpu/src/exposure.rs | 5 +++--
+ docs/indirect-lighting.md       | 6 +++---
+ 3 files changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 8530c2a..28c7edf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -6,7 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+ ## [Unreleased]
+ 
+ ### Changed
+-- **Indirect light stand-in** (15/12/2026): on a host without ray tracing the light the screen probes would have bounced into rooms is estimated from the frame and written behind `CS_ScreenProbes_TemporalResolve` (`crates/larp-gpu/src/standin.rs`, cherry-picked from icy's own build for the RX 5700 XT; `docs/indirect-lighting.md`). With it on, the exposure ceiling is off unless asked for and the ambient fill is not drawn (its measures and the holds stay). `LARP_AMBIENT=0` turns it off and gives the lighting as it was. RX 5700 XT, Series X profile at 1440p: bedroom 09:08, terrace 13:00, 18:30 and 22:00 lit, at this branch's frame times (35 to 49 ms).
++- **Exposure ceiling kept with the stand-in** (17/12/2026): the 3 EV ceiling (`LARP_EXPOSURE_CEILING`) no longer steps back while the indirect light stand-in is on. Without it daylit rooms ran 3 to 6 EV: sun patches blew out flat white and a veil hung toward the windows. `LARP_EXPOSURE_CEILING=off` gives the earlier behaviour.
++- **Indirect light stand-in** (15/12/2026): on a host without ray tracing the light the screen probes would have bounced into rooms is estimated from the frame and written behind `CS_ScreenProbes_TemporalResolve` (`crates/larp-gpu/src/standin.rs`, cherry-picked from icy's own build for the RX 5700 XT; `docs/indirect-lighting.md`). With it on, the ambient fill is not drawn (its measures and the holds stay). `LARP_AMBIENT=0` turns it off and gives the lighting as it was. RX 5700 XT, Series X profile at 1440p: bedroom 09:08, terrace 13:00, 18:30 and 22:00 lit, at this branch's frame times (35 to 49 ms).
+ - **Water reflection colour cleared before its sky pass** (15/12/2026): on a host without ray tracing the texels `8673201660135e58` does not write are cleared first, so the water's temporal resolve reads no stale memory there (`crates/larp-gpu/src/blackout.rs`; `LARP_CLEAR_BEFORE_RUN=0` leaves them).
+ 
+ ## [1.0.8] - 2026-12-15
+diff --git a/crates/larp-gpu/src/exposure.rs b/crates/larp-gpu/src/exposure.rs
+index 68cf018..7e82e09 100644
+--- a/crates/larp-gpu/src/exposure.rs
++++ b/crates/larp-gpu/src/exposure.rs
+@@ -94,8 +94,9 @@ fn ceiling() -> Option<f32> {
+     *CEILING.get_or_init(|| match std::env::var("LARP_EXPOSURE_CEILING") {
+         Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+         Ok(v) => v.trim().parse::<f32>().ok().filter(|c| c.is_finite()),
+-        // (With the indirect light stand-in on, `crate::standin`, no ceiling unless asked for.)
+-        Err(_) => (!larp_shader::emit::host_ray_queries() && !crate::standin::on()).then_some(DEFAULT_CEILING),
++        // (Kept with the indirect light stand-in on, `crate::standin`: together they hold daylit
++        // rooms to 3 EV instead of the title's 3 to 6: shaped sun patches, no veil.)
++        Err(_) => (!larp_shader::emit::host_ray_queries()).then_some(DEFAULT_CEILING),
+     })
+ }
+ 
+diff --git a/docs/indirect-lighting.md b/docs/indirect-lighting.md
+index 35d360c..fc4ca4b 100644
+--- a/docs/indirect-lighting.md
++++ b/docs/indirect-lighting.md
+@@ -18,9 +18,9 @@ down to make up for it, which puts the windows, the sky and the phone's screen w
+ | **The first 120 frames are not measured.** After a load they read about 13 times too bright and held the room too bright for a minute. | `standin.rs`, `after()` | none |
+ | **The water's reflection colour is cleared before its sky pass** (`8673201660135e58`): texels that pass does not write were read as neighbours by the water's temporal resolve with whatever the memory held (green streaks at some render sizes). | `crates/larp-gpu/src/blackout.rs`; `State::clear_before_run` in `draw.rs` | `LARP_CLEAR_BEFORE_RUN` |
+ 
+-With the stand-in on, two things of this tree step back unless asked for by their own switches: the exposure
+-ceiling (`LARP_EXPOSURE_CEILING`) is off, and the ambient fill is not drawn (its measures stay: the holds on
+-particles and reflections read them). `LARP_AMBIENT=0` gives the lighting as it was before this branch.
++With the stand-in on, the ambient fill is not drawn unless asked for (its measures stay: the holds on
++particles and reflections read them). The exposure ceiling (`LARP_EXPOSURE_CEILING`, 3 EV) stays on with it:
++without it daylit rooms ran 3 to 6 EV, sun patches blew out flat white and a veil hung toward the windows. `LARP_AMBIENT=0` gives the lighting as it was before this branch.
+ 
+ ## Measured (RX 5700 XT, Series X profile, 2560x1440, the title's own upscaler)
+ 
+-- 
+2.56.1.windows.1
+

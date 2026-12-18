@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: icy <370521347+icyFri@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 08:16:56 -0800
+Subject: [PATCH 3/9] Ray tracing: build no structures when LARP_RAY_QUERIES=0
+
+LARP_RAY_QUERIES=0 turns every ray query of the title's programs into a
+miss, but the host's ray tracing set-up only looked at the card's tier. A
+card with ray tracing (an RX 6500 XT, 4 GB) went on building the
+structures every frame for programs that no longer trace: about 320 MB of
+card memory and its build time spent for nothing, and the panel's RT row
+stayed on. Now the set-up stops there, as on a card without ray tracing.
+---
+ crates/larp-gpu/src/rt.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 43cc846..0a3651e 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -232,6 +232,15 @@ fn make_ready() -> Option<Ready> {
+     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+     TIER.store(tier as u64, Ordering::Relaxed);
+     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
++    // LARP_RAY_QUERIES=0 makes every ray query of the title's programs a miss
++    // (`larp_shader::emit`): nothing would read the structures, so none are
++    // built. Without this a card with ray tracing went on building them every
++    // frame for programs that no longer trace (its memory and time, and the
++    // panel's RT row on), as a card without ray tracing never does.
++    if std::env::var("LARP_RAY_QUERIES").is_ok_and(|v| v.trim() == "0") {
++        tracing::info!("host ray tracing: off (LARP_RAY_QUERIES=0), no structures are built");
++        return None;
++    }
+     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+         return None;
+-- 
+2.56.1.windows.1
+

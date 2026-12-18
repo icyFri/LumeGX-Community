@@ -1,0 +1,2075 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: icy <370521347+icyFri@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:47:38 -0800
+Subject: [PATCH 1/9] Lighting: indirect light stand-in and water reflection
+ clear
+
+The bounce light the screen probes would have brought is estimated
+from the frame and written behind CS_ScreenProbes_TemporalResolve
+(standin.rs, cherry-picked from my own unpublished build for the
+RX 5700 XT; derived from VIctory-RDNA1-Hybrid, GPL-3.0-or-later). The
+water's reflection colour is cleared before its sky pass
+8673201660135e58 (blackout.rs).
+
+With the stand-in on, the exposure ceiling is off unless asked for and
+the ambient fill is not drawn; its measures and the holds stay.
+LARP_AMBIENT=0 gives the lighting as it was.
+
+RX 5700 XT, Series X profile, 2560x1440, on 1.0.8, controlled A-B
+testing: in an indoor environment (Jason's house in Key Lento)
+38.3-40.0 ms with the change and 37.3-39.1 ms without, the room lit
+where 1.0.8 alone shows it black with only the window visible; on the
+terrace at night 36.2-37.4 ms with and 36.7-38.1 ms without.
+docs/indirect-lighting.md has the pieces, switches and what is open.
+---
+ CHANGELOG.md                           |   4 +
+ crates/larp-gpu/src/ambient.rs         |   3 +-
+ crates/larp-gpu/src/blackout.rs        | 502 +++++++++++++
+ crates/larp-gpu/src/descriptor/host.rs |  93 +++
+ crates/larp-gpu/src/draw.rs            | 256 +++++++
+ crates/larp-gpu/src/exposure.rs        |   3 +-
+ crates/larp-gpu/src/lib.rs             |   2 +
+ crates/larp-gpu/src/pipeline.rs        |   4 +
+ crates/larp-gpu/src/pipeline/host.rs   |   2 +
+ crates/larp-gpu/src/pipeline/make.rs   |   1 +
+ crates/larp-gpu/src/standin.rs         | 949 +++++++++++++++++++++++++
+ docs/environment-variables.md          |   8 +
+ docs/indirect-lighting.md              |  47 ++
+ 13 files changed, 1872 insertions(+), 2 deletions(-)
+ create mode 100644 crates/larp-gpu/src/blackout.rs
+ create mode 100644 crates/larp-gpu/src/standin.rs
+ create mode 100644 docs/indirect-lighting.md
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a1173ab..8530c2a 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+ 
+ ## [Unreleased]
+ 
++### Changed
++- **Indirect light stand-in** (15/12/2026): on a host without ray tracing the light the screen probes would have bounced into rooms is estimated from the frame and written behind `CS_ScreenProbes_TemporalResolve` (`crates/larp-gpu/src/standin.rs`, cherry-picked from icy's own build for the RX 5700 XT; `docs/indirect-lighting.md`). With it on, the exposure ceiling is off unless asked for and the ambient fill is not drawn (its measures and the holds stay). `LARP_AMBIENT=0` turns it off and gives the lighting as it was. RX 5700 XT, Series X profile at 1440p: bedroom 09:08, terrace 13:00, 18:30 and 22:00 lit, at this branch's frame times (35 to 49 ms).
++- **Water reflection colour cleared before its sky pass** (15/12/2026): on a host without ray tracing the texels `8673201660135e58` does not write are cleared first, so the water's temporal resolve reads no stale memory there (`crates/larp-gpu/src/blackout.rs`; `LARP_CLEAR_BEFORE_RUN=0` leaves them).
++
+ ## [1.0.8] - 2026-12-15
+ 
+ Stable release of the 1.0.8 betas with SonicRaT's RX 5700 XT work (LumeGX-RDNA1 #45).
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index 536090d..ff906fb 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -1108,7 +1108,8 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash:
+         }
+         // The screen probes' traced light takes the fill's place (`crate::screenprobes`); the mean and the cells
+         // above stay, the holds read them.
+-        if !crate::screenprobes::lights() {
++        // (Nor with the indirect light stand-in on, `crate::standin`, which lights what the fill would.)
++        if !crate::screenprobes::lights() && !crate::standin::on() {
+             list7.Barrier(&[group(&between)]);
+             l.SetPipelineState(&pass.pipeline);
+             // (the eighth constant is the cells' cap until here, the fill's share of the sky from here)
+diff --git a/crates/larp-gpu/src/blackout.rs b/crates/larp-gpu/src/blackout.rs
+new file mode 100644
+index 0000000..a693977
+--- /dev/null
++++ b/crates/larp-gpu/src/blackout.rs
+@@ -0,0 +1,502 @@
++//! The textures a compute pass the host refused would have written, cleared
++//! to zero in its place.
++//!
++//! The host refuses some of the title's programs for good (the replacements
++//! that trace rays, on a host without ray tracing): their dispatches are
++//! dropped, and the textures they fill keep whatever memory they had. The
++//! title's lighting reads those as light: patches of colour. Cleared, they
++//! read as no light. `LARP_DROPPED_CLEAR=0` leaves them as they are.
++
++// (In this tree only the clears before a program runs are wired, `crate::draw`.)
++#![allow(dead_code)]
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++/// Whether the clears are on (`LARP_DROPPED_CLEAR`, default on).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_DROPPED_CLEAR").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"));
++        tracing::info!(on, "dropped passes: their textures cleared to zero (LARP_DROPPED_CLEAR)");
++        on
++    })
++}
++
++/// A heap the shader cannot see, for the CPU half of a clear's view (read
++/// when the clear is recorded, so its slots go round).
++struct Cpu {
++    _heap: ID3D12DescriptorHeap,
++    start: usize,
++    step: usize,
++}
++
++const CPU_SLOTS: u32 = 256;
++
++fn cpu_heap() -> Option<&'static Cpu> {
++    static HEAP: OnceLock<Option<Cpu>> = OnceLock::new();
++    HEAP.get_or_init(|| {
++        let host = crate::host::host()?;
++        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
++            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++            NumDescriptors: CPU_SLOTS,
++            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
++            NodeMask: 0,
++        };
++        // SAFETY: a valid description.
++        let heap: ID3D12DescriptorHeap = match unsafe { host.device.CreateDescriptorHeap(&desc) } {
++            Ok(h) => h,
++            Err(e) => {
++                tracing::warn!(error = %e, "dropped passes: no heap for clears");
++                return None;
++            }
++        };
++        // SAFETY: a live heap.
++        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
++        // SAFETY: a live device.
++        let step =
++            unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
++        Some(Cpu { _heap: heap, start, step })
++    })
++    .as_ref()
++}
++
++/// The typed format a texture of `format` is cleared as: its own, or for a
++/// typeless one the unsigned integer format of its layout.
++fn view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
++    Some(match format {
++        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_UINT,
++        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_UINT,
++        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_UINT,
++        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UINT,
++        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UINT,
++        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_UINT,
++        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_UINT,
++        DXGI_FORMAT_R8G8_TYPELESS => DXGI_FORMAT_R8G8_UINT,
++        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_UINT,
++        DXGI_FORMAT_R8_TYPELESS => DXGI_FORMAT_R8_UINT,
++        DXGI_FORMAT_UNKNOWN => return None,
++        f if format_typeless(f) => return None,
++        f => f,
++    })
++}
++
++/// Typeless formats [`view_format`] has no mapping for.
++fn format_typeless(f: DXGI_FORMAT) -> bool {
++    matches!(
++        f,
++        DXGI_FORMAT_R32G32B32_TYPELESS
++            | DXGI_FORMAT_R32G8X24_TYPELESS
++            | DXGI_FORMAT_R24G8_TYPELESS
++            | DXGI_FORMAT_B8G8R8A8_TYPELESS
++            | DXGI_FORMAT_B8G8R8X8_TYPELESS
++    )
++}
++
++/// An unordered access view of all of mip 0 of `texture`, if it is one a
++/// clear can reach: a 2D (or 2D array) or 3D texture with unordered access.
++pub(crate) fn view_of(texture: &ID3D12Resource) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
++    // SAFETY: a live resource.
++    let desc = unsafe { texture.GetDesc() };
++    if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 || desc.SampleDesc.Count != 1 {
++        return None;
++    }
++    let format = view_format(desc.Format)?;
++    let layers = u32::from(desc.DepthOrArraySize);
++    let (dimension, view) = match desc.Dimension {
++        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (
++            D3D12_UAV_DIMENSION_TEXTURE3D,
++            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: layers },
++            },
++        ),
++        D3D12_RESOURCE_DIMENSION_TEXTURE2D if layers == 1 => (
++            D3D12_UAV_DIMENSION_TEXTURE2D,
++            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
++        ),
++        D3D12_RESOURCE_DIMENSION_TEXTURE2D => (
++            D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
++            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
++                    MipSlice: 0,
++                    FirstArraySlice: 0,
++                    ArraySize: layers,
++                    PlaneSlice: 0,
++                },
++            },
++        ),
++        _ => return None,
++    };
++    Some(D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: dimension, Anonymous: view })
++}
++
++/// Textures cleared to zero just before a program that does run writes them,
++/// on a host without ray tracing (`LARP_CLEAR_BEFORE_RUN=0` leaves them, `1`
++/// clears them on any host): (program, root slot, table dword).
++///
++/// The water reflections' sky pass (`DeferredFallbacksWater_SkyProbe`)
++/// writes the half-size reflection colour only where its tiles' rays ask for
++/// sky, and the fill after it only where a neighbour can be copied; texels
++/// next to the water (leaves, posts, the pier) get no write in a frame. The
++/// water's temporal resolve (9a33a94e28209a2f) still reads them as
++/// neighbours and takes whatever the memory held, which at some render sizes
++/// is a huge green: streaks and glitter on the water. Cleared first, those
++/// texels read as no light. (Measured on an RX 5700 XT, Series X profile, at
++/// 2560x1440: green on the water from up to 455 to 0-3 per 100k sampled
++/// pixels; clean at 1920x1080 before and after; the purple of 3440x1440 gone.)
++const BEFORE_RUN: [(&str, u8, u32); 1] = [("8673201660135e58", 1, 48)];
++
++/// A trial (`LARP_CLEAR_GLASS=1`, off otherwise): the same clear for the
++/// alpha/glass chain's sky pass (b7953a05b189dfc1), whose half-size
++/// reflection colour goes through the same fill to its own temporal resolve
++/// (34992f2b65a789a5). Not yet measured.
++const BEFORE_RUN_GLASS: [(&str, u8, u32); 1] = [("b7953a05b189dfc1", 1, 48)];
++
++/// The textures cleared before a program runs, as switched on.
++fn before_run_list() -> impl Iterator<Item = &'static (&'static str, u8, u32)> {
++    let water = if before_run_on() { &BEFORE_RUN[..] } else { &[] };
++    let glass = if glass_on() { &BEFORE_RUN_GLASS[..] } else { &[] };
++    water.iter().chain(glass.iter())
++}
++
++/// Whether the texture at table dword `offset` of root `slot` of `hash` is
++/// cleared before the program runs ([`BEFORE_RUN`]).
++pub(crate) fn before_run(hash: &str, slot: u8, offset: u32) -> bool {
++    before_run_list().any(|&(h, s, o)| h == hash && s == slot && o == offset)
++}
++
++/// Whether a dispatch of `hash` has textures to clear first.
++pub(crate) fn clears_before_run(hash: &str) -> bool {
++    before_run_list().any(|&(h, ..)| h == hash)
++}
++
++fn glass_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_CLEAR_GLASS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
++        tracing::info!(on, "glass reflection colour cleared before its sky pass, a trial (LARP_CLEAR_GLASS)");
++        on
++    })
++}
++
++fn before_run_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = match std::env::var("LARP_CLEAR_BEFORE_RUN").ok().as_deref().map(str::trim) {
++            Some("1" | "on" | "true") => true,
++            Some("0" | "off" | "false") => false,
++            _ => !crate::standin::host_traces(),
++        };
++        tracing::info!(on, "water reflection colour cleared before its sky pass (LARP_CLEAR_BEFORE_RUN)");
++        on
++    })
++}
++
++/// What a clear of one texture of a dropped program writes.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Fill {
++    /// Zero in every channel (no light).
++    Zero,
++    /// This 32-bit pattern into the first channel only, the others kept:
++    /// by a clear where the texture has that one 32-bit channel, else by a
++    /// pass of ours ([`set_first`]; a 2D texture of one layer only).
++    One(u32),
++    /// Left as it is: read by the program, not written, or no value known
++    /// that reads as "nothing" to its readers.
++    Keep,
++}
++
++/// The reflections' V-buffer traces (`RaytraceVBuffer_*`, shaders/replace):
++/// their textures at root 1 from this dword on are lighting, hit distance,
++/// shader bin and the ray control they read, 8 dwords apart.
++const VBUFFER: [(&str, u32); 6] = [
++    ("6d7fe7745ab9c6d8", 136),
++    ("41d9434155880e8a", 136),
++    ("08e50a381bf0a55d", 136),
++    ("8e5d070d8d4793ea", 136),
++    ("0fa0a1fcb90a8d21", 128),
++    ("381ef16494cc782d", 128),
++];
++
++/// The hit distance a V-buffer trace writes for a ray that hit nothing
++/// (`-1.0`).
++const MISSED: u32 = 0xBF80_0000;
++
++/// What clearing the texture at table dword `offset` of root `slot` of
++/// the dropped program `hash` writes. The V-buffer traces' outputs take
++/// what a miss writes; their ray control (an input) and their bins (no
++/// verified "none" value) are kept. Every other program's textures are
++/// zeroed.
++pub(crate) fn fill_for(hash: &str, slot: u8, offset: u32) -> Fill {
++    let Some(&(_, first)) = VBUFFER.iter().find(|(h, _)| *h == hash) else {
++        return Fill::Zero;
++    };
++    if slot != 1 {
++        return Fill::Keep;
++    }
++    match offset.checked_sub(first) {
++        Some(0) => Fill::Zero,
++        Some(8) => Fill::One(MISSED),
++        _ => Fill::Keep,
++    }
++}
++
++/// Whether a texture of `format` (as [`view_of`] views it) has one 32-bit
++/// channel, and whether that channel is a float (cleared by its bits).
++fn one_channel(format: DXGI_FORMAT) -> Option<bool> {
++    match format {
++        DXGI_FORMAT_R32_FLOAT => Some(true),
++        DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT => Some(false),
++        _ => None,
++    }
++}
++
++/// Whether `fill` writes anything into a texture viewed as `desc` (a
++/// pattern into one 32-bit channel, or by [`set_first`] into a 2D texture of
++/// one layer).
++pub(crate) fn writes(fill: Fill, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {
++    match fill {
++        Fill::Zero => true,
++        Fill::One(_) => one_channel(desc.Format).is_some() || desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D,
++        Fill::Keep => false,
++    }
++}
++
++/// Whether a texture of `format` (as [`view_of`] views it) holds integers.
++fn integer(format: DXGI_FORMAT) -> bool {
++    matches!(
++        format,
++        DXGI_FORMAT_R32G32B32A32_UINT
++            | DXGI_FORMAT_R32G32B32A32_SINT
++            | DXGI_FORMAT_R32G32B32_UINT
++            | DXGI_FORMAT_R32G32B32_SINT
++            | DXGI_FORMAT_R16G16B16A16_UINT
++            | DXGI_FORMAT_R16G16B16A16_SINT
++            | DXGI_FORMAT_R32G32_UINT
++            | DXGI_FORMAT_R32G32_SINT
++            | DXGI_FORMAT_R10G10B10A2_UINT
++            | DXGI_FORMAT_R8G8B8A8_UINT
++            | DXGI_FORMAT_R8G8B8A8_SINT
++            | DXGI_FORMAT_R16G16_UINT
++            | DXGI_FORMAT_R16G16_SINT
++            | DXGI_FORMAT_R32_UINT
++            | DXGI_FORMAT_R32_SINT
++            | DXGI_FORMAT_R8G8_UINT
++            | DXGI_FORMAT_R8G8_SINT
++            | DXGI_FORMAT_R16_UINT
++            | DXGI_FORMAT_R16_SINT
++            | DXGI_FORMAT_R8_UINT
++            | DXGI_FORMAT_R8_SINT
++    )
++}
++
++/// The pass that sets the first channel of every texel of a 2D texture,
++/// keeping the others: as integers or as floats, by the view's format.
++const SET_FIRST: &str = r#"
++#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
++cbuffer C : register(b0) { uint width; uint height; uint bits; uint unused; };
++#ifdef INTEGER
++RWTexture2D<uint4> image : register(u0);
++#else
++RWTexture2D<float4> image : register(u0);
++#endif
++[RootSignature(RS)]
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= width || id.y >= height) return;
++#ifdef INTEGER
++    uint4 v = image[id.xy];
++    v.x = bits;
++#else
++    float4 v = image[id.xy];
++    v.x = asfloat(bits);
++#endif
++    image[id.xy] = v;
++}
++"#;
++
++struct SetFirst {
++    root: ID3D12RootSignature,
++    /// Floats, integers.
++    pso: [ID3D12PipelineState; 2],
++}
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for SetFirst {}
++// SAFETY: as above.
++unsafe impl Sync for SetFirst {}
++
++fn set_first_pass() -> Option<&'static SetFirst> {
++    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
++    use windows::Win32::Graphics::Direct3D::ID3DBlob;
++    use windows::core::s;
++    static PASS: OnceLock<Option<SetFirst>> = OnceLock::new();
++    PASS.get_or_init(|| {
++        let host = crate::host::host()?;
++        let compile = |integer: bool| -> Option<Vec<u8>> {
++            let source = format!("{}{SET_FIRST}", if integer { "#define INTEGER\n" } else { "" });
++            let mut code: Option<ID3DBlob> = None;
++            let mut errors: Option<ID3DBlob> = None;
++            // SAFETY: the source and names live through the call.
++            let made = unsafe {
++                D3DCompile(source.as_ptr().cast(), source.len(), s!("set-first"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
++            };
++            let bytes = |b: &ID3DBlob| {
++                // SAFETY: the blob's own bytes.
++                unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }.to_vec()
++            };
++            if made.is_err() {
++                let text = errors.as_ref().map(|e| String::from_utf8_lossy(&bytes(e)).into_owned());
++                tracing::warn!(?text, "dropped passes: the first-channel pass did not compile");
++                return None;
++            }
++            code.as_ref().map(bytes)
++        };
++        let (floats, integers) = (compile(false)?, compile(true)?);
++        // SAFETY: the root signature is inside the shader; plain creations.
++        unsafe {
++            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &floats).ok()?;
++            let pso = |code: &[u8]| -> Option<ID3D12PipelineState> {
++                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: std::mem::transmute_copy(&root),
++                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                    ..Default::default()
++                };
++                host.device.CreateComputePipelineState(&desc).ok()
++            };
++            let pso = [pso(&floats)?, pso(&integers)?];
++            Some(SetFirst { root, pso })
++        }
++    })
++    .as_ref()
++}
++
++/// Records our pass that sets the first channel of every texel of the 2D
++/// `texture` to `bits`, keeping the others, into `list`: `gpu`, a slot of
++/// its bound view heap holding the view `desc` of it. It binds its own
++/// compute root signature and pipeline: the caller forgets the list's.
++/// Whether it was recorded.
++pub(crate) fn set_first(
++    list: &ID3D12GraphicsCommandList,
++    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
++    texture: &ID3D12Resource,
++    desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
++    bits: u32,
++) -> bool {
++    let Some(pass) = set_first_pass() else {
++        return false;
++    };
++    // SAFETY: a live texture.
++    let d = unsafe { texture.GetDesc() };
++    let (width, height) = (d.Width as u32, d.Height);
++    let constants = [width, height, bits, 0u32];
++    // SAFETY: an open list with the view heap of `gpu` set; our root
++    // signature and pipeline.
++    unsafe {
++        list.SetComputeRootSignature(&pass.root);
++        list.SetPipelineState(&pass.pso[usize::from(integer(desc.Format))]);
++        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
++        list.SetComputeRootDescriptorTable(1, gpu);
++        list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
++    }
++    CLEARED.fetch_add(1, Ordering::Relaxed);
++    true
++}
++
++static NEXT: AtomicU32 = AtomicU32::new(0);
++/// Textures cleared since the last report.
++static CLEARED: AtomicU64 = AtomicU64::new(0);
++
++/// Records a clear of `texture` with `fill` into `list` (one [`writes`]
++/// allows): `gpu`, a slot of the list's bound view heap holding the view
++/// `desc` of it. The texture is in the state the dropped pass would have
++/// written it in (the title's barriers put it there).
++pub(crate) fn clear(
++    list: &ID3D12GraphicsCommandList,
++    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
++    texture: &ID3D12Resource,
++    desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
++    fill: Fill,
++) {
++    let (Some(cpu), Some(host)) = (cpu_heap(), crate::host::host()) else {
++        return;
++    };
++    // (One clear at a time: lists recorded on several threads must not take
++    // the same slot of the ring between its view's making and the clear.)
++    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
++    let at = D3D12_CPU_DESCRIPTOR_HANDLE {
++        ptr: cpu.start + (NEXT.fetch_add(1, Ordering::Relaxed) % CPU_SLOTS) as usize * cpu.step,
++    };
++    // SAFETY: a slot of our heap, a live texture the description fits; an
++    // open list with the view heap of `gpu` set.
++    unsafe {
++        host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(desc), at);
++        match (fill, one_channel(desc.Format)) {
++            (Fill::One(bits), None) => {
++                drop(_one);
++                set_first(list, gpu, texture, desc, bits);
++                return;
++            }
++            (Fill::One(bits), Some(true)) => {
++                list.ClearUnorderedAccessViewFloat(gpu, at, texture, &[f32::from_bits(bits); 4], &[]);
++            }
++            (Fill::One(bits), Some(false)) => list.ClearUnorderedAccessViewUint(gpu, at, texture, &[bits; 4], &[]),
++            (Fill::Zero, _) => list.ClearUnorderedAccessViewUint(gpu, at, texture, &[0u32; 4], &[]),
++            _ => return,
++        }
++    }
++    CLEARED.fetch_add(1, Ordering::Relaxed);
++}
++
++/// For the frame report: textures cleared a frame.
++pub(crate) fn report(frames: f64) {
++    let cleared = CLEARED.swap(0, Ordering::Relaxed);
++    if cleared > 0 {
++        tracing::info!(
++            "dropped passes: {:.1} textures a frame cleared to zero (LARP_DROPPED_CLEAR=0 leaves them)",
++            cleared as f64 / frames.max(1.0)
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The first-channel pass compiles, for floats and integers, with
++    /// `D3DCompile` as the run compiles it.
++    #[test]
++    fn set_first_compiles() {
++        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
++        use windows::Win32::Graphics::Direct3D::ID3DBlob;
++        use windows::core::s;
++        for integer in [false, true] {
++            let source = format!("{}{SET_FIRST}", if integer { "#define INTEGER\n" } else { "" });
++            let mut code: Option<ID3DBlob> = None;
++            let mut errors: Option<ID3DBlob> = None;
++            // SAFETY: the source and names live through the call.
++            let made = unsafe {
++                D3DCompile(source.as_ptr().cast(), source.len(), s!("set-first"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
++            };
++            let text = errors.map(|e| {
++                // SAFETY: the blob's own bytes.
++                let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
++                String::from_utf8_lossy(b).into_owned()
++            });
++            assert!(made.is_ok(), "{text:?}");
++        }
++    }
++
++    #[test]
++    fn vbuffer_fills() {
++        assert_eq!(fill_for("6d7fe7745ab9c6d8", 1, 136), Fill::Zero);
++        assert_eq!(fill_for("6d7fe7745ab9c6d8", 1, 144), Fill::One(MISSED));
++        assert_eq!(fill_for("6d7fe7745ab9c6d8", 1, 152), Fill::Keep);
++        assert_eq!(fill_for("6d7fe7745ab9c6d8", 1, 160), Fill::Keep);
++        assert_eq!(fill_for("0fa0a1fcb90a8d21", 1, 136), Fill::One(MISSED));
++        assert_eq!(fill_for("ffffffffffffffff", 1, 136), Fill::Zero);
++    }
++}
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index d2275e0..81c1acc 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1684,6 +1684,99 @@ impl HostHeap {
+         crate::shows::wrote(self.cpu(index), None, "null");
+     }
+ 
++    /// Makes slot `index` (a dynamic one) a view of mip 0 of `texture`, a
++    /// single-sampled 2D or 3D texture, made by larp and not from a record
++    /// of the title's: `unordered` an unordered access view as `format`,
++    /// else a shader resource view of a 2D texture's first slice, read as
++    /// one channel (`format` ignored: a depth or typeless format is read as
++    /// its first channel). False, and the slot untouched, for a texture
++    /// those views do not fit.
++    pub(crate) fn texture_view_at(&self, index: u32, texture: &ID3D12Resource, unordered: bool, format: DXGI_FORMAT) -> bool {
++        let Some(host) = host() else { return false };
++        // SAFETY: a live resource.
++        let desc = unsafe { texture.GetDesc() };
++        let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++        if desc.SampleDesc.Count != 1 || !(volume || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
++            return false;
++        }
++        let at = self.cpu(index);
++        if unordered {
++            if desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
++                return false;
++            }
++            let (dimension, view) = if volume {
++                let w = D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::from(desc.DepthOrArraySize) };
++                (D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: w })
++            } else if desc.DepthOrArraySize == 1 {
++                let t = D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 };
++                (D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: t })
++            } else {
++                return false;
++            };
++            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: dimension, Anonymous: view };
++            // SAFETY: a slot of our heap and a live texture with unordered
++            // access.
++            unsafe { host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&desc), at) };
++        } else {
++            let format = match desc.Format {
++                DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
++                DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
++                DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
++                    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
++                }
++                DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
++                DXGI_FORMAT_R16_FLOAT => DXGI_FORMAT_R16_FLOAT,
++                _ => return false,
++            };
++            // (The program reads a Texture2D.)
++            if volume || desc.DepthOrArraySize != 1 {
++                return false;
++            }
++            let t = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
++            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                Format: format,
++                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: t },
++            };
++            // SAFETY: a slot of our heap and a live texture.
++            unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
++        }
++        crate::shows::wrote(at, Some(texture), "as a view larp made of a texture");
++        self.set_shift(index, 0);
++        self.keep_shown(index, texture);
++        true
++    }
++
++    /// Makes slot `index` (a dynamic one) a shader resource view of no 2D
++    /// texture, one float channel: reads give zeros.
++    pub(crate) fn null_texture_view_at(&self, index: u32) {
++        self.keep(index, None);
++        self.set_shift(index, 0);
++        let Some(host) = host() else { return };
++        let t = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
++        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: DXGI_FORMAT_R32_FLOAT,
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: t },
++        };
++        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
++        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.cpu(index)) };
++        crate::shows::wrote(self.cpu(index), None, "null");
++    }
++
++    /// Makes slot `index` (a dynamic one) the unordered access view `desc`
++    /// of `texture`, made by larp.
++    pub(crate) fn unordered_view_at(&self, index: u32, texture: &ID3D12Resource, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) {
++        let Some(host) = host() else { return };
++        // SAFETY: a slot of our heap and a live texture the description fits.
++        unsafe { host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(desc), self.cpu(index)) };
++        crate::shows::wrote(self.cpu(index), Some(texture), "as a view larp made of a texture");
++        self.set_shift(index, 0);
++        self.keep_shown(index, texture);
++    }
++
+     /// The shader-visible handle of slot `index`.
+     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+         D3D12_GPU_DESCRIPTOR_HANDLE {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 7e22624..b847909 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4927,6 +4927,13 @@ impl State {
+             once!("dispatch: dropped, with a graphics pipeline");
+             return;
+         }
++        // Textures a program reads as neighbours and may not write, cleared first (`crate::blackout`).
++        if let Some(s) = p.stages.first()
++            && crate::blackout::clears_before_run(&s.shader.hash)
++        {
++            let shader = s.shader.clone();
++            self.clear_before_run(list, &shader);
++        }
+         if !self.bind(list, p, true) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             return;
+@@ -4993,6 +5000,255 @@ impl State {
+         if let Some(stage) = p.stages.first() {
+             crate::ambient::dispatched(list, self, &stage.shader.hash);
+         }
++        // The indirect light stand-in behind the programs it follows (`crate::standin`).
++        if let Some(role) = p.stages.first().and_then(|s| s.shader.standin)
++            && crate::standin::on()
++            && self.standin(list, p, role)
++        {
++            // (The stand-in bound its own compute root and pipeline.)
++            self.host_pipeline = 0;
++            self.host_roots[1] = 0;
++        }
++    }
++
++    /// The host list given the title's heaps, if it has others (or none):
++    /// before anything that names a slot of them on the GPU.
++    fn heaps_on(&mut self, list: &HostList) {
++        if self.host_heaps == self.heaps {
++            return;
++        }
++        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
++        let mut n = 0usize;
++        for &h in &self.heaps {
++            if h != 0
++                && let Some(host_heap) = crate::descriptor::heap(h as This).host()
++            {
++                list.keep(&host_heap.heap);
++                if n < heaps.len() {
++                    heaps[n] = Some(host_heap.heap.clone());
++                    n += 1;
++                }
++            }
++        }
++        // SAFETY: an open list and shader-visible heaps.
++        unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
++        self.host_heaps = self.heaps;
++        self.host_roots = [0; 2];
++    }
++
++    /// Before a dispatch of `shader` that runs: the textures of its tables'
++    /// unordered views [`crate::blackout::before_run`] names, cleared to
++    /// zero, the dispatch ordered after the clears.
++    fn clear_before_run(&mut self, list: &HostList, shader: &crate::pipeline::Shader) {
++        let hash = shader.hash.clone();
++        let pick = |slot: u8, offset: u32| {
++            crate::blackout::before_run(&hash, slot, offset).then_some(crate::blackout::Fill::Zero)
++        };
++        self.clear_views(list, shader, &pick, true);
++    }
++
++    /// The textures of `shader`'s tables' unordered views that `pick` gives
++    /// a fill, cleared with it; with `ordered`, a barrier after the clears
++    /// so the next use of each comes after them.
++    fn clear_views(
++        &mut self,
++        list: &HostList,
++        shader: &crate::pipeline::Shader,
++        pick: &dyn Fn(u8, u32) -> Option<crate::blackout::Fill>,
++        ordered: bool,
++    ) {
++        let Some(t) = shader.translated() else {
++            once!(hash = %shader.hash, "dropped passes: a refused program without a translation, its textures left");
++            return;
++        };
++        if self.heaps[0] == 0 {
++            return;
++        }
++        let title_heap = crate::descriptor::heap(self.heaps[0] as This);
++        let Some(heap) = title_heap.host() else {
++            return;
++        };
++        let mut textures: Vec<(This, std::sync::Arc<crate::resource::HostTexture>, D3D12_UNORDERED_ACCESS_VIEW_DESC, crate::blackout::Fill)> =
++            Vec::new();
++        // (Diagnostics for the log: views named, and of those not textures
++        // a clear reaches.)
++        let (mut named, mut other) = (0u32, 0u32);
++        for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
++            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
++                continue;
++            };
++            let Some(View::Unordered(resource, ..)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
++            else {
++                continue;
++            };
++            let Some(copy) = crate::resource::host_copy(resource as This) else {
++                continue;
++            };
++            if textures.iter().any(|(_, c, ..)| std::sync::Arc::ptr_eq(c, &copy)) {
++                continue;
++            }
++            let Some(fill) = pick(u.slot, u.table_offset_dwords) else {
++                continue;
++            };
++            named += 1;
++            match crate::blackout::view_of(&copy.texture) {
++                Some(desc) if crate::blackout::writes(fill, &desc) => textures.push((resource as This, copy, desc, fill)),
++                Some(_) => {}
++                None => other += 1,
++            }
++        }
++        if textures.is_empty() {
++            once!(hash = %shader.hash, named, other, "dropped passes: a refused program with no textures to clear");
++            return;
++        }
++        let n = textures.len() as u32;
++        let Some(first) = heap.dynamic(n) else {
++            once!("dropped passes: no free slots to clear their textures");
++            return;
++        };
++        self.dynamic.push((std::ptr::from_ref(title_heap) as usize, first, n));
++        let fills = || textures.iter().map(|(_, _, d, f)| (d.Format.0, *f)).collect::<Vec<_>>();
++        if ordered {
++            once!(hash = %shader.hash, textures = n, fills = ?fills(), "a program's textures cleared before it runs (format, fill)");
++        } else {
++            once!(
++                hash = %shader.hash,
++                textures = n,
++                fills = ?fills(),
++                named,
++                "dropped passes: a refused program's textures cleared (format, fill)"
++            );
++        }
++        // (As a bind does: a pass of larp's own may have left the list with
++        // its heaps, which the state no longer tells.)
++        if list.pass_state_left() {
++            self.set_again(list);
++        }
++        self.heaps_on(list);
++        for (i, (resource, copy, desc, fill)) in textures.iter().enumerate() {
++            let index = first + i as u32;
++            // (Noted as a write of the list's, as a dispatch's unordered views
++            // are: the list holds the texture until it ran, and orders it.)
++            list.uses(*resource, copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32);
++            heap.unordered_view_at(index, &copy.texture, desc);
++            crate::blackout::clear(&list.list, heap.gpu_handle(index), &copy.texture, desc, *fill);
++        }
++        if ordered {
++            let barriers: Vec<D3D12_RESOURCE_BARRIER> = textures
++                .iter()
++                .map(|(_, copy, ..)| D3D12_RESOURCE_BARRIER {
++                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
++                            // SAFETY: a copy of the pointer, the texture held by `copy`.
++                            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
++                        }),
++                    },
++                })
++                .collect();
++            // SAFETY: an open list; live textures.
++            unsafe { list.list.ResourceBarrier(&barriers) };
++        }
++        if textures.iter().any(|(.., f)| matches!(f, crate::blackout::Fill::One(_))) {
++            // (A first-channel pass may have bound its own compute root and
++            // pipeline.)
++            self.host_pipeline = 0;
++            self.host_roots[1] = 0;
++        }
++    }
++
++    /// The stand-in for the indirect light after a dispatch of `p`
++    /// (`crate::standin`, ported from VIctory-RDNA1-Hybrid). Whether it
++    /// recorded anything.
++    fn standin(&mut self, list: &HostList, p: &HostPipeline, role: crate::standin::Role) -> bool {
++        use crate::standin::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT};
++        let Some(t) = p.stages.first().map(|s| s.translated()) else {
++            return false;
++        };
++        if self.heaps[0] == 0 {
++            return false;
++        }
++        let title_heap = crate::descriptor::heap(self.heaps[0] as This);
++        let Some(heap) = title_heap.host() else {
++            return false;
++        };
++        // The texture behind a table entry the program uses, as the title's
++        // record names it now. Its views are made again in slots of larp's
++        // own below: the title's slots in the host heap may be left for
++        // later, null, or made otherwise (a buffer view, another format),
++        // and a pass of larp's reading one of those hangs the GPU.
++        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
++            t.used.iter().find(|u| {
++                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
++            })?;
++            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
++                return None;
++            };
++            let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
++                View::Shader(r, _) | View::Unordered(r, ..) => r,
++                _ => return None,
++            };
++            crate::resource::host_copy(resource as This).map(|c| c.texture.clone())
++        };
++        let at = match role {
++            Role::Resolve => LIGHT,
++            Role::Radiance => RADIANCE,
++            Role::Air => AIR,
++        };
++        let image = entry(ResourceType::Uav, at);
++        let depth = match role {
++            Role::Resolve => entry(ResourceType::Srv, DEPTH).map(Some),
++            Role::Radiance | Role::Air => Some(None),
++        };
++        let (Some(image), Some(depth)) = (image, depth) else {
++            once!(?role, "no stand-in for the indirect light: other tables");
++            return false;
++        };
++        // SAFETY: live resources.
++        let of = unsafe { image.GetDesc() };
++        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
++        let (formats, view): (&[i32], DXGI_FORMAT) = match role {
++            Role::Resolve => (&[42, 39], DXGI_FORMAT_R32_UINT),
++            Role::Radiance | Role::Air => (&[26], DXGI_FORMAT_R11G11B10_FLOAT),
++        };
++        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++        let sized = depth.as_ref().is_none_or(|d| {
++            // SAFETY: a live resource.
++            let seen = unsafe { d.GetDesc() };
++            (seen.Width, seen.Height) == (of.Width, of.Height)
++        });
++        if !formats.contains(&of.Format.0) || !sized || volume != (role == Role::Air) {
++            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
++            return false;
++        }
++        let Some(first) = heap.dynamic(2) else {
++            once!(?role, "no stand-in for the indirect light: no free slots");
++            return false;
++        };
++        self.dynamic.push((std::ptr::from_ref(title_heap) as usize, first, 2));
++        let made = match &depth {
++            Some(d) => heap.texture_view_at(first, d, false, DXGI_FORMAT::default()),
++            None => {
++                heap.null_texture_view_at(first);
++                true
++            }
++        };
++        if !made || !heap.texture_view_at(first + 1, &image, true, view) {
++            once!(?role, "no stand-in for the indirect light: no views of its images");
++            return false;
++        }
++        crate::standin::after(
++            list,
++            role,
++            &Views {
++                image: heap.gpu_handle(first + 1),
++                depth: heap.gpu_handle(first),
++                size: [of.Width as u32, of.Height],
++                slices: u32::from(of.DepthOrArraySize),
++            },
++        )
+     }
+ 
+     /// With the pass recorder on (`crate::passrec`), before an execution of
+diff --git a/crates/larp-gpu/src/exposure.rs b/crates/larp-gpu/src/exposure.rs
+index 951db39..68cf018 100644
+--- a/crates/larp-gpu/src/exposure.rs
++++ b/crates/larp-gpu/src/exposure.rs
+@@ -94,7 +94,8 @@ fn ceiling() -> Option<f32> {
+     *CEILING.get_or_init(|| match std::env::var("LARP_EXPOSURE_CEILING") {
+         Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+         Ok(v) => v.trim().parse::<f32>().ok().filter(|c| c.is_finite()),
+-        Err(_) => (!larp_shader::emit::host_ray_queries()).then_some(DEFAULT_CEILING),
++        // (With the indirect light stand-in on, `crate::standin`, no ceiling unless asked for.)
++        Err(_) => (!larp_shader::emit::host_ray_queries() && !crate::standin::on()).then_some(DEFAULT_CEILING),
+     })
+ }
+ 
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index ee2f54d..acb930a 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -125,6 +125,8 @@ mod shader_manifest;
+ pub mod shader_replace;
+ pub mod sharpen;
+ mod ambient;
++mod standin;
++mod blackout;
+ mod screenprobes;
+ mod exposure;
+ mod postsweep;
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 049535c..29cc996 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -64,6 +64,8 @@ pub(crate) struct Shader {
+     translated: OnceLock<Option<Translated>>,
+     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+     quad: OnceLock<Option<Translated>>,
++    /// A compute program the indirect light stand-in runs behind (`crate::standin`).
++    pub(crate) standin: Option<crate::standin::Role>,
+ }
+ 
+ impl std::fmt::Debug for Shader {
+@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
+                 container: bytes.to_vec(),
+                 translated: OnceLock::new(),
+                 quad: OnceLock::new(),
++                standin: (stage == "compute").then(|| crate::standin::role(bytes)).flatten(),
+             })
+         })
+         .clone()
+@@ -383,6 +386,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+         container: Vec::new(),
+         translated,
+         quad: OnceLock::new(),
++        standin: None,
+     }))
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 2740ed2..a6dd2e4 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -626,6 +626,7 @@ fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
+         // (not a program's hash: nothing is found by it)
+         hash: format!("own-{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]),
+         container: Vec::new(),
++        standin: None,
+         translated: std::sync::OnceLock::from(Some(translated())),
+         quad: std::sync::OnceLock::from(Some(translated())),
+     })
+@@ -748,6 +749,7 @@ impl HostPipeline {
+             // (not a program's hash: nothing is found by it)
+             hash: if indexed { format!("{}-records-indexed", ms.hash) } else { format!("{}-records", ms.hash) },
+             container: Vec::new(),
++            standin: None,
+             translated: std::sync::OnceLock::from(Some(Translated {
+                 host: vs,
+                 used: Vec::new(),
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 20d359e..33c5b89 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2442,6 +2442,7 @@ mod tests {
+             container: Vec::new(),
+             translated: OnceLock::new(),
+             quad: OnceLock::new(),
++            standin: None,
+         });
+         Arc::new(Pending::new(vec![shader], None))
+     }
+diff --git a/crates/larp-gpu/src/standin.rs b/crates/larp-gpu/src/standin.rs
+new file mode 100644
+index 0000000..f71dd4d
+--- /dev/null
++++ b/crates/larp-gpu/src/standin.rs
+@@ -0,0 +1,949 @@
++//! A stand-in for the indirect light the title traces rays for, on a host
++//! without ray tracing (no tier 1.1: AMD RDNA1, e.g. the RX 5700 XT).
++//!
++//! Ported from VIctory-RDNA1-Hybrid (`crates/victory-gpu/src/ambient.rs`,
++//! GPL-3.0-or-later), whose notes follow. Where the stand-in can go, and in
++//! which of the program's images, is beloooo's find (VIctory-Belobug-AMD,
++//! 06031237, 4f45ab88, cd9f78ce, GPL-3.0-or-later), which puts a constant
++//! there, shaded in creases from the scene's depth; the estimate from the
++//! frame is VIctory-RDNA1-Hybrid's.
++//!
++//! Without host ray tracing the title's rays find nothing (`crate::rt`: its
++//! programs with host queries are dropped). Its program that resolves the
++//! diffuse light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`)
++//! then leaves the sky's light outdoors, nothing indoors (walls are black
++//! where no lamp or sun reaches) and, in blocks of the picture's tiles, what
++//! the probes' memory held. Right after that program the light is raised to
++//! an estimate and bounded by a multiple of it.
++//!
++//! The estimate is worked out from the frame, so it follows the hour, the
++//! room and its lamps by itself: the light the visible surfaces send out
++//! (the title keeps it for its own screen traces:
++//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
++//! cells, and every point gets the mean of the cells weighted by the share
++//! of its surroundings they cover, as a directional value (first-order
++//! harmonics at 160x90 points, taken between them by depth).
++//!
++//! What it assumes: what is not on screen sends out what is (with a slow
++//! mean of the last seconds, so that turning into a dark corner is not black
++//! at once). No occlusion but the creases'.
++//!
++//! `LARP_AMBIENT`:
++//! - unset: 0.12 of the estimate on a host without ray tracing (also when the
++//!   title picks its own lighting without rays), off on one with it.
++//! - `0`/`off`: the title's own output.
++//! - a number: that share of the estimate (1: all of it).
++//! - `constant:<level>`: the constant, as beloooo's fork has it.
++//!
++//! `LARP_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
++//!
++//! The air of a room is lit by the same probes: without rays they hold the
++//! sky's light indoors too, a brown veil at sunset. `LARP_AMBIENT_AIR`
++//! bounds what the air scatters by a multiple of the light around (unset:
++//! as the title has it; VIctory-RDNA1-Hybrid's notes found 1.5 clears a
++//! milky haze indoors).
++
++use std::sync::{Mutex, OnceLock};
++
++use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
++use windows::Win32::Graphics::Direct3D::ID3DBlob;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::s;
++
++use crate::host::{HostList, host};
++
++/// Programs of the title the stand-in follows.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Role {
++    /// Resolves the diffuse light.
++    Resolve,
++    /// Keeps the light visible surfaces send out.
++    Radiance,
++    /// Adds the lamps' light to what the air scatters (the last program
++    /// that writes that volume before it is summed up along the view).
++    Air,
++}
++
++/// The program's part in this, by its name in the container.
++pub(crate) fn role(container: &[u8]) -> Option<Role> {
++    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
++    if has(b"CS_ScreenProbes_TemporalResolve") {
++        Some(Role::Resolve)
++    } else if has(b"CS_CacheScreenSpaceRadiance") {
++        Some(Role::Radiance)
++    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
++        Some(Role::Air)
++    } else {
++        None
++    }
++}
++
++/// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
++/// and reads the scene's depth, and where the other writes the light of
++/// visible surfaces: root parameter and place in its table, in dwords.
++pub(crate) const LIGHT: (u8, u32) = (1, 176);
++pub(crate) const DEPTH: (u8, u32) = (0, 464);
++pub(crate) const RADIANCE: (u8, u32) = (1, 16);
++/// Where the light the air scatters is.
++pub(crate) const AIR: (u8, u32) = (1, 32);
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Set {
++    Off,
++    Estimate(f32),
++    Constant(f32),
++}
++
++/// `LARP_AMBIENT`; `unset` is what it is when it is not set.
++fn parse(set: &str, unset: Set) -> Set {
++    let set = set.trim();
++    if set.is_empty() {
++        return unset;
++    }
++    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
++    match set.strip_prefix("constant:") {
++        Some(level) => number(level).map_or(Set::Off, Set::Constant),
++        None => number(set).map_or(Set::Off, Set::Estimate),
++    }
++}
++
++fn set() -> Set {
++    static SET: OnceLock<Set> = OnceLock::new();
++    *SET.get_or_init(|| {
++        // (Until 2026-12-13 also off when the title picked its own lighting
++        // without rays. On an RX 5700 XT, Series X profile: the bedroom at
++        // 09:08 was then dark under a glare veil from the curtains and the
++        // character near black; at 0.8 walls, bed and character were lit and
++        // the veil gone. Shadows at noon downtown were filled instead of
++        // black; the night deck kept its darks; a night terrace after a jump
++        // from noon kept its lamps' contrast once a cut starts the means
++        // again, `CUT`.)
++        // 0.12 since 2026-12-15: at 0.8 the bedroom at 09:08 stood at an exposure
++        // of 0.0012, a quarter of the view outdoors, and the phone's screen, a
++        // fixed light, was black; at 0.1 the exposure is 0.014, the room lit as
++        // before on screen and the phone read. A night terrace looks the same.
++        let unset = if host_traces() { Set::Off } else { Set::Estimate(0.12) };
++        let set = parse(&std::env::var("LARP_AMBIENT").unwrap_or_default(), unset);
++        tracing::info!(
++            ?set,
++            "indirect light stand-in (LARP_AMBIENT: 0 off, a share of the estimate, or constant:<level>; on by \
++             default where the host has no ray tracing)"
++        );
++        set
++    })
++}
++
++/// Set when the title was made to pick its own lighting without rays
++/// (the loader's `rt_fallback`). The stand-in no longer turns off for it:
++/// the title's own indirect light was far too dark indoors (see [`set`]).
++pub(crate) static TITLE_WITHOUT_RAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether the host has ray tracing tier 1.1, which the title's rays need
++/// (`crate::rt`).
++pub(crate) fn host_traces() -> bool {
++    let Some(host) = host() else {
++        return false;
++    };
++    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++    // SAFETY: a plain query into a struct of its size.
++    let asked = unsafe {
++        host.device.CheckFeatureSupport(
++            D3D12_FEATURE_D3D12_OPTIONS5,
++            (&raw mut options).cast(),
++            size_of_val(&options) as u32,
++        )
++    };
++    asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
++}
++
++/// Whether the stand-in is on.
++pub(crate) fn on() -> bool {
++    set() != Set::Off
++}
++
++/// The most the air scatters, as a multiple of the light around
++/// (`LARP_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
++fn air() -> f32 {
++    static SET: OnceLock<f32> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("LARP_AMBIENT_AIR").unwrap_or_default();
++        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
++    })
++}
++
++/// The limits on the room's light (`LARP_AMBIENT_LIMITS=<low>,<high>,<floor>`):
++/// between `low` and `high` times its mean over about a minute, and no lower
++/// than `floor` times the brightest that mean was lately. Defaults 0.6, 1.6,
++/// 0.25; `0` turns the limits off.
++fn limits() -> [f32; 3] {
++    static SET: OnceLock<[f32; 3]> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("LARP_AMBIENT_LIMITS").unwrap_or_default();
++        let mut limits = [0.6f32, 1.6, 0.25];
++        if set.trim() == "0" {
++            limits = [0.0, f32::MAX, 0.0];
++        } else {
++            for (to, v) in limits.iter_mut().zip(set.split(',')) {
++                if let Ok(v) = v.trim().parse::<f32>() && v.is_finite() && v >= 0.0 {
++                    *to = v;
++                }
++            }
++        }
++        tracing::info!(low = limits[0], high = limits[1], floor = limits[2], "indirect light stand-in: limits on the room's light (LARP_AMBIENT_LIMITS)");
++        limits
++    })
++}
++
++/// The most of what the title's program left that stays, as a multiple of
++/// the stand-in's light there (`LARP_AMBIENT_MOST`, default 4; `0`: all of
++/// it stays).
++fn most() -> f32 {
++    static SET: OnceLock<f32> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("LARP_AMBIENT_MOST").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
++        let most = match set {
++            Some(v) if v == 0.0 => f32::MAX,
++            Some(v) => v,
++            None => 4.0,
++        };
++        tracing::info!(most, "indirect light stand-in: the most of the title's own light kept, times the stand-in's (LARP_AMBIENT_MOST)");
++        most
++    })
++}
++
++/// The pixel program that draws the phone's screen (its G-buffer pass).
++pub(crate) const PHONE_SHADER: &str = "909d7b7af414d9e0";
++/// The phone's screen was drawn since the stand-in last measured (`crate::draw`).
++pub(crate) static PHONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// `screen=<x>` of the live settings: a trial factor for the phone's screen.
++pub(crate) fn screen() -> Option<f32> {
++    live().screen
++}
++
++/// Settings given while the game runs (`LARP_AMBIENT_LIVE=<file>`, read again every
++/// quarter second): words of `key=value` on any lines, `level` (the share of the estimate),
++/// `true` (`LARP_AMBIENT_TRUE`; 0 off), `own` (`LARP_AMBIENT_OWN`), `limits=<low>,<high>,<floor>`
++/// (`0`: none) and `restart=<any number>`, which starts everything kept again when the
++/// number changes. For trying settings without a start of the game each (2026-12-15:
++/// four settings took four starts, eight minutes).
++#[derive(Clone, Copy, Default)]
++struct Live {
++    level: Option<f32>,
++    units: Option<f32>,
++    own: Option<f32>,
++    screen: Option<f32>,
++    hold: bool,
++    limits: Option<[f32; 3]>,
++    restart: u32,
++}
++
++static LIVE_RESTART: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++fn live() -> Live {
++    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
++    let Some(path) = PATH.get_or_init(|| std::env::var_os("LARP_AMBIENT_LIVE").map(Into::into)) else {
++        return Live::default();
++    };
++    static READ: Mutex<Option<(std::time::Instant, Live)>> = Mutex::new(None);
++    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((at, live)) = *read
++        && at.elapsed() < std::time::Duration::from_millis(250)
++    {
++        return live;
++    }
++    let mut live = read.map(|r| r.1).unwrap_or_default();
++    if let Ok(text) = std::fs::read_to_string(path) {
++        live = Live::default();
++        for word in text.split_whitespace() {
++            let Some((key, value)) = word.split_once('=') else { continue };
++            let number = value.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
++            match key {
++                "level" => live.level = number.filter(|v| *v > 0.0),
++                "true" => live.units = number,
++                "own" => live.own = number,
++                "screen" => live.screen = number.filter(|v| *v > 0.0),
++                "hold" => live.hold = value != "0",
++                "restart" => live.restart = value.parse().unwrap_or(0),
++                "limits" if value == "0" => live.limits = Some([0.0, f32::MAX, 0.0]),
++                "limits" => {
++                    let v: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
++                    if let [low, high, floor] = v[..] {
++                        live.limits = Some([low, high, floor]);
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
++    *read = Some((std::time::Instant::now(), live));
++    live
++}
++
++/// The exposure the title last read back (`crate::copyback`), as bits; 0 none yet.
++pub(crate) static EXPOSURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// What the kept light is multiplied by to be in the scene's own units: with
++/// `LARP_AMBIENT_TRUE=<units>`, 1 / (the title's exposure x units); unset, 1.
++fn unexpose() -> f32 {
++    static UNITS: OnceLock<f32> = OnceLock::new();
++    let units = *UNITS.get_or_init(|| {
++        std::env::var("LARP_AMBIENT_TRUE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
++    });
++    let units = live().units.unwrap_or(units);
++    let exposure = f32::from_bits(EXPOSURE.load(std::sync::atomic::Ordering::Relaxed));
++    if units > 0.0 && exposure > 0.0 { 1.0 / (exposure.clamp(1e-5, 64.0) * units) } else { 1.0 }
++}
++
++/// How much of the stand-in's own light of the frame before is taken out of what it
++/// measures, as the share of it a surface sends back (`LARP_AMBIENT_OWN`, default 0: none).
++fn own() -> f32 {
++    static SET: OnceLock<f32> = OnceLock::new();
++    *SET.get_or_init(|| {
++        std::env::var("LARP_AMBIENT_OWN").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0)
++    })
++}
++
++/// Strength and radius of the creases' shade.
++fn shade() -> [f32; 2] {
++    static SET: OnceLock<[f32; 2]> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let mut shade = [1.0, 0.6];
++        let set = std::env::var("LARP_AMBIENT_SHADE").unwrap_or_default();
++        for (to, v) in shade.iter_mut().zip(set.split(',')) {
++            if let Ok(v) = v.trim().parse() {
++                *to = v;
++            }
++        }
++        shade
++    })
++}
++
++const SOURCE: &str = r#"
++#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
++#define CX 64
++#define CY 36
++#define CELLS (CX * CY)
++#define PX 160
++#define PY 90
++#define CUT 8.0
++// Frames the light around must stay past CUT before it counts as a new place.
++#define CUT_FRAMES 240.0
++cbuffer Set : register(b0) {
++    float level; float constant; float strength; float radius;
++    float near; float tan_y; uint width; uint height;
++    float follow; float most; float air; float own;
++    float swing_low; float swing_high; float floor_share; float unexpose;
++};
++Texture2D<float> depth : register(t0);
++// Cells: the light they send out (then, at CELLS, the slow mean), from
++// CELLS + 1 on where they are.
++RWStructuredBuffer<float4> cells : register(u1);
++// Three a point: red, green and blue, each a mean and a direction.
++RWStructuredBuffer<float4> points : register(u2);
++static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
++
++// The point seen at a texel, in metres from the eye (x right, y up, z away).
++float3 seen(int2 p, float2 size) {
++    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
++    float z = min(near / max(d, 1e-7), 1000.0);
++    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
++    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
++}
++
++#ifdef KEEP
++RWTexture2D<float3> radiance : register(u0);
++[RootSignature(RS)]
++[numthreads(8, 4, 1)]
++void keep(uint3 at : SV_DispatchThreadID) {
++    uint w, h;
++    radiance.GetDimensions(w, h);
++    float3 sum = 0;
++    float raw = 0;
++    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
++        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
++        float3 c = max(radiance[p], 0.0);
++        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
++        // The title keeps this light times its exposure: back to the scene's own units
++        // (LARP_AMBIENT_TRUE, a trial of 2026-12-15; 1 leaves it as kept).
++        c *= unexpose;
++        raw += dot(c / max(1.0, dot(c, LUMA) / 20.0), LUMA);
++        // Less what the stand-in itself lit there the frame before (LARP_AMBIENT_OWN, a trial
++        // of 2026-12-15: whether the light it adds raises the light it measures).
++        c = max(c - own * level * cells[CELLS].rgb, 0.0);
++        // Lamps and glints count, but not for everything.
++        sum += c / max(1.0, dot(c, LUMA) / 20.0);
++    }
++    // (The fourth: what it sent out before the stand-in's own light was taken off, for the readout.)
++    cells[at.y * CX + at.x] = float4(sum / 25.0, raw / 25.0);
++}
++[RootSignature(RS)]
++[numthreads(1, 1, 1)]
++void mean() {
++    float3 sum = 0;
++    float raw = 0;
++    for (uint i = 0; i < CELLS; i++) { sum += cells[i].rgb; raw += cells[i].a; }
++    // For the readout: this frame's mean as measured, and its brightness before the stand-in's own was taken off.
++    cells[2 * CELLS + 3] = float4(sum / CELLS, raw / CELLS);
++    float4 was = cells[CELLS];
++    // A negative `follow`: everything kept starts again from this frame (LARP_AMBIENT_LIVE restart).
++    bool restart = follow < 0.0;
++    float f = abs(follow);
++    if (restart) was.a = 0.0;
++    float3 now = sum / CELLS;
++    // Up as fast as it follows, down a quarter as fast: a look at the
++    // floor or a wall for a while leaves the room as lit as it was.
++    float rate = dot(now, LUMA) >= dot(was.rgb, LUMA) ? f : f * 0.25;
++    float3 room = was.a > 0.0 ? lerp(was.rgb, now, rate) : now;
++    // The limits (LARP_AMBIENT_LIMITS): the room's light stays between
++    // `swing_low` and `swing_high` times its slow mean (about a minute), so
++    // turning to the sky or to a dark wall moves it little; and no lower
++    // than `floor_share` of the brightest the slow mean was lately (fading
++    // over many minutes), so night and deep shade keep some light.
++    float4 slow = cells[2 * CELLS + 1];
++    float4 lately = cells[2 * CELLS + 2];
++    if (restart) { slow.a = 0.0; lately.a = 0.0; }
++    // A cut: the light around more than CUT times brighter or darker than
++    // its slow mean is a new place or time (a jump from noon to night is some
++    // hundred times; a turn to the sky or a dark wall a few), not a look
++    // away: everything kept starts again from now. (2026-12-13: after the
++    // clock jumped from 12:00 to 22:00 the floor below, a quarter of noon,
++    // lit a night terrace like an overcast day.)
++    float ln = dot(now, LUMA);
++    float lw = slow.a > 0.0 ? dot(slow.rgb, LUMA) : ln;
++    // Only when it stays so for CUT_FRAMES: at night one lit sign entering or
++    // leaving the picture is more than CUT times, and cut at once it left
++    // the same spot lit with the sign in view and black without it
++    // (recording of 2026-12-14). Until then the limits below hold the light
++    // near its slow mean. The count rides in the room cell's fourth value.
++    bool past = max(ln, 1e-6) > CUT * max(lw, 1e-6) || max(lw, 1e-6) > CUT * max(ln, 1e-6);
++    // (`follow` 0: held as it is, the count too.)
++    float held = f == 0.0 ? max(was.a - 1.0, 0.0) : (past ? max(was.a - 1.0, 0.0) + 1.0 : 0.0);
++    if (held > CUT_FRAMES) {
++        held = 0.0;
++        room = now;
++        slow.a = 0.0;
++        lately.a = 0.0;
++    }
++    float3 s = slow.a > 0.0 ? lerp(slow.rgb, room, f * 0.03) : room;
++    float ls = dot(s, LUMA);
++    float3 r = lately.a > 0.0 ? lately.rgb : s;
++    r = ls >= dot(r, LUMA) ? lerp(r, s, f * 0.25) : lerp(r, s, f * 0.002);
++    cells[2 * CELLS + 1] = float4(s, 1.0);
++    cells[2 * CELLS + 2] = float4(r, 1.0);
++    float lr = dot(room, LUMA);
++    float lo = max(swing_low * ls, floor_share * dot(r, LUMA));
++    float hi = max(swing_high * ls, lo);
++    if (lr < lo) {
++        // Too dark: as bright as the floor, in the room's own colour where
++        // it has one, else in the slow mean's.
++        float3 tint = lr > 1e-6 ? room : (ls > 1e-6 ? s : r);
++        room = tint * (lo / max(dot(tint, LUMA), 1e-6));
++    } else if (lr > hi) {
++        room *= hi / lr;
++    }
++    cells[CELLS] = float4(room, 1.0 + held);
++}
++#endif
++
++#ifdef PLACE
++[RootSignature(RS)]
++[numthreads(8, 4, 1)]
++void place(uint3 at : SV_DispatchThreadID) {
++    float2 size = float2(width, height);
++    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
++    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
++}
++#endif
++
++#ifdef GATHER
++[RootSignature(RS)]
++[numthreads(8, 2, 1)]
++void gather(uint3 at : SV_DispatchThreadID) {
++    float2 size = float2(width, height);
++    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
++    float r2 = 0.25 + 0.0025 * p.z * p.z;
++    float whole = 0;
++    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
++    for (uint i = 0; i < CELLS; i++) {
++        float4 c = cells[CELLS + 1 + i];
++        float3 L = cells[i].rgb;
++        float3 d = c.xyz - p;
++        float dd = dot(d, d);
++        float w = c.w / (dd + r2);
++        float3 dir = d / sqrt(dd + 0.25 * r2);
++        whole += w;
++        toward += w * dir;
++        light += w * L;
++        red += w * L.r * dir;
++        green += w * L.g * dir;
++        blue += w * L.b * dir;
++    }
++    whole = max(whole, 1e-6);
++    light /= whole;
++    toward /= whole;
++    uint at0 = (at.y * PX + at.x) * 3;
++    points[at0] = float4(red / whole - light.r * toward, light.r);
++    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
++    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
++}
++#endif
++
++#ifdef AIR
++RWTexture3D<float3> scattered : register(u0);
++// No more than a multiple of the light around: of the room as the last
++// seconds showed it, and of the surface seen in this direction (towards a
++// window the air outside may be as bright as the sky is).
++[RootSignature(RS)]
++[numthreads(8, 8, 2)]
++void clear_air(uint3 at : SV_DispatchThreadID) {
++    uint w, h, d;
++    scattered.GetDimensions(w, h, d);
++    if (at.x >= w || at.y >= h || at.z >= d) return;
++    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
++    uint at0 = (q.y * PX + q.x) * 3;
++    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
++    float far = float(at.z) / float(d);
++    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
++    float3 c = scattered[at];
++    float has = dot(c, LUMA);
++    if (has > cap) scattered[at] = c * (cap / has);
++}
++#endif
++
++#ifdef RAISE
++RWTexture2D<uint> light : register(u0);
++float3 unpack(uint v) {
++    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
++}
++uint pack(float3 c) {
++    c = clamp(c, 0.0, 65408.0);
++    float top = max(c.r, max(c.g, c.b));
++    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
++    float scale = exp2(float(24 - e));
++    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
++    uint3 m = min(uint3(c * scale + 0.5), 511u);
++    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
++}
++[RootSignature(RS)]
++[numthreads(8, 8, 1)]
++void raise(uint3 at : SV_DispatchThreadID) {
++    float2 size = float2(width, height);
++    if (at.x >= width || at.y >= height) return;
++    int2 p = int2(at.xy);
++    float3 c = seen(p, size);
++    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
++    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
++    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
++    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
++    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
++    if (dot(n, c) > 0.0) n = -n;
++    // How open it is (as in beloooo's cd9f78ce).
++    float open = 1.0;
++    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
++    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
++    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
++        float sum = 0.0;
++        const int N = 12;
++        for (int i = 0; i < N; i++) {
++            float a = i * 2.399963 + noise * 6.2831853;
++            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
++            float3 v = seen(p + int2(round(o)), size) - c;
++            float vv = dot(v, v);
++            float over = dot(v, n) - 0.004 * c.z - 0.005;
++            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
++        }
++        open = saturate(1.0 - strength * 2.0 * sum / N);
++    }
++    float3 found;
++    if (constant > 0.0) {
++        found = float3(1.0, 0.98, 0.94) * constant * open;
++        light[p] = pack(found);
++        return;
++    }
++    // Between the four points around, those at its own depth first; which
++    // four is dithered a little.
++    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
++    int2 g0 = int2(floor(g));
++    float2 f = g - float2(g0);
++    float4 sr = 0, sg = 0, sb = 0;
++    float sum = 0;
++    for (int k = 0; k < 4; k++) {
++        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
++        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
++        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
++        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
++        uint at0 = (q.y * PX + q.x) * 3;
++        sr += w * points[at0];
++        sg += w * points[at0 + 1];
++        sb += w * points[at0 + 2];
++        sum += w;
++    }
++    float3 all = float3(sr.w, sg.w, sb.w) / sum;
++    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
++    found = clamp(found, 0.2 * all, 2.5 * all);
++    // No darker than most of the room's light as the last seconds showed
++    // it: what is on screen alone is all floor when looking down.
++    float3 room = cells[CELLS].rgb;
++    found = max(lerp(found, room, ROOM_SHARE), 0.6 * room) * level * open;
++    float3 was = unpack(light[p]);
++    // What the program left counts as far as it can be true: the sky's light
++    // outdoors, not the blocks of other memory.
++    float top = max(dot(found, LUMA) * most, 1e-6);
++    float has = dot(was, LUMA);
++    was *= min(1.0, top / max(has, 1e-6));
++    light[p] = pack(max(was, found));
++}
++#endif
++"#;
++
++/// Bytes of the cells' buffer and of the points'.
++const CELLS: u64 = 64 * 36;
++const CELL_BYTES: u64 = (2 * CELLS + 4) * 16;
++const POINT_BYTES: u64 = 160 * 90 * 48;
++
++struct Pass {
++    root: ID3D12RootSignature,
++    keep: ID3D12PipelineState,
++    mean: ID3D12PipelineState,
++    place: ID3D12PipelineState,
++    gather: ID3D12PipelineState,
++    raise: ID3D12PipelineState,
++    air: ID3D12PipelineState,
++    cells: ID3D12Resource,
++    points: ID3D12Resource,
++}
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Pass {}
++// SAFETY: as above.
++unsafe impl Sync for Pass {}
++
++/// `source` compiled by `D3DCompile` at `entry` for `target`.
++fn compile(source: &str, entry: windows::core::PCSTR, target: windows::core::PCSTR) -> windows::core::Result<Vec<u8>> {
++    let mut code: Option<ID3DBlob> = None;
++    let mut errors: Option<ID3DBlob> = None;
++    // SAFETY: the source and names live through the call; out pointers ours.
++    let compiled = unsafe {
++        D3DCompile(source.as_ptr().cast(), source.len(), s!("ambient"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
++    };
++    let bytes = |b: &ID3DBlob| {
++        // SAFETY: the blob's own bytes.
++        unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }.to_vec()
++    };
++    if let Err(e) = compiled {
++        if let Some(errors) = &errors {
++            tracing::warn!("indirect light stand-in: a pass did not compile: {}", String::from_utf8_lossy(&bytes(errors)));
++        }
++        return Err(e);
++    }
++    code.as_ref().map(bytes).ok_or_else(windows::core::Error::empty)
++}
++
++/// How much of a place's light is the room's, as the last seconds showed
++/// it, rather than of the surfaces on screen around it (`LARP_AMBIENT_ROOM`,
++/// 0 to 1, default 0.9): more holds the light steadier as the view turns.
++/// (2026-12-14, bedroom with the camera turning: the character's brightness
++/// varied by 22% at 0.2, 13% at 0.9; 42% without the stand-in.)
++fn room_share() -> f32 {
++    static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
++    *SHARE.get_or_init(|| {
++        let share = std::env::var("LARP_AMBIENT_ROOM")
++            .ok()
++            .and_then(|v| v.trim().parse::<f32>().ok())
++            .filter(|v| v.is_finite())
++            .map_or(0.9, |v| v.clamp(0.0, 1.0));
++        tracing::info!(share, "ambient: the room's share of the light (LARP_AMBIENT_ROOM)");
++        share
++    })
++}
++
++fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
++    let mut root: Option<ID3D12RootSignature> = None;
++    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
++        let code = compile(&format!("#define {part}\n#define ROOM_SHARE {:.3}\n{SOURCE}", room_share()), entry, s!("cs_5_1"))?;
++        // SAFETY: the root signature is inside the shader; plain creations.
++        unsafe {
++            if root.is_none() {
++                root = Some(device.CreateRootSignature(0, &code)?);
++            }
++            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                ..Default::default()
++            };
++            device.CreateComputePipelineState(&desc)
++        }
++    };
++    let keep = pipeline("KEEP", s!("keep"))?;
++    let mean = pipeline("KEEP", s!("mean"))?;
++    let place = pipeline("PLACE", s!("place"))?;
++    let gather = pipeline("GATHER", s!("gather"))?;
++    let raise = pipeline("RAISE", s!("raise"))?;
++    let air = pipeline("AIR", s!("clear_air"))?;
++    let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
++    Ok(Pass {
++        root: root.ok_or_else(windows::core::Error::empty)?,
++        keep,
++        mean,
++        place,
++        gather,
++        raise,
++        air,
++        cells: made(CELL_BYTES)?,
++        points: made(POINT_BYTES)?,
++    })
++}
++
++fn pass() -> Option<&'static Pass> {
++    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
++    PASS.get_or_init(|| {
++        let host = host()?;
++        make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
++            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
++            .ok()
++    })
++    .as_ref()
++}
++
++fn uav_barrier(list: &ID3D12GraphicsCommandList) {
++    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
++    // SAFETY: an open list; the barrier names no resource.
++    unsafe { list.ResourceBarrier(&[barrier]) };
++}
++
++/// Whether the light of a frame has been kept: the estimate has something
++/// to begin with.
++static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// What the passes read and write, as views in the heap the list has set.
++pub(crate) struct Views {
++    /// The image the title's program just wrote.
++    pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
++    /// The scene's depth, for [`Role::Resolve`].
++    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
++    /// The size of the image, and how many slices it has.
++    pub(crate) size: [u32; 2],
++    pub(crate) slices: u32,
++}
++
++/// After the title's program of that role, in `list` with the program's view
++/// heap set. Replaces the list's compute root signature and pipeline; false
++/// if it recorded nothing.
++pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
++    use std::sync::atomic::Ordering;
++    let Some(pass) = pass() else {
++        return false;
++    };
++    let (level, constant) = match set() {
++        Set::Off => return false,
++        Set::Estimate(level) => (live().level.unwrap_or(level), 0.0f32),
++        Set::Constant(level) => (0.0, level),
++    };
++    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
++        return false;
++    }
++    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
++        return false;
++    }
++    static SAID: Mutex<u32> = Mutex::new(0);
++    {
++        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++        if *said < 4 {
++            *said += 1;
++            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
++        }
++    }
++    list.keep(&pass.cells);
++    list.keep(&pass.points);
++    let [strength, radius] = shade();
++    let floats = [level, constant, strength, radius, 0.1, 0.45];
++    let mut words = [0u32; 16];
++    for (to, v) in words.iter_mut().zip(floats) {
++        *to = v.to_bits();
++    }
++    words[6] = views.size[0];
++    words[7] = views.size[1];
++    // Negative for one frame when a restart is asked for ([`live`]).
++    // Also through the first frames the stand-in runs in: what a load shows (6 to 7 where the
++    // room then reads 0.5, 2026-12-15) began the slow means and held the room up.
++    static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++    let early = role == Role::Radiance && FRAMES.fetch_add(1, Ordering::Relaxed) < 120;
++    let restart = role == Role::Radiance && (LIVE_RESTART.swap(live().restart, Ordering::Relaxed) != live().restart || early);
++    // With the phone up (`hold=1` of the live settings, a trial of 2026-12-15) nothing kept
++    // moves: its close-up of a hand and a wall is not the room.
++    let phone = role == Role::Radiance && PHONE.swap(false, Ordering::Relaxed) && live().hold;
++    words[8] = (if restart { -0.04f32 } else if phone { 0.0 } else { 0.04f32 }).to_bits();
++    words[9] = most().to_bits();
++    words[10] = air().to_bits();
++    words[11] = live().own.unwrap_or_else(own).to_bits();
++    let [low, high, floor] = live().limits.unwrap_or_else(limits);
++    words[12] = low.to_bits();
++    words[13] = high.to_bits();
++    words[14] = floor.to_bits();
++    words[15] = unexpose().to_bits();
++    let l = &list.list;
++    // SAFETY: an open list with the heap of the views set; the title's
++    // program has just used both views, so their textures are in the states
++    // these views need; buffers the list keeps.
++    unsafe {
++        uav_barrier(l);
++        l.SetComputeRootSignature(&pass.root);
++        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
++        l.SetComputeRootDescriptorTable(1, views.depth);
++        l.SetComputeRootDescriptorTable(2, views.image);
++        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
++        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
++        let run = |pso: &ID3D12PipelineState, x, y, z| {
++            l.SetPipelineState(pso);
++            l.Dispatch(x, y, z);
++            uav_barrier(l);
++        };
++        match role {
++            Role::Radiance => {
++                run(&pass.keep, 8, 9, 1);
++                run(&pass.mean, 1, 1, 1);
++                KEPT.store(true, Ordering::Relaxed);
++                said(list, pass, level);
++            }
++            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
++            Role::Resolve => {
++                if constant == 0.0 {
++                    run(&pass.place, 8, 9, 1);
++                    run(&pass.gather, 20, 45, 1);
++                }
++                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
++            }
++        }
++    }
++    true
++}
++
++/// The stand-in's own numbers, said once in `LARP_SAY_AMBIENT=<frames>` frames
++/// (2026-12-15: whether the light it adds raises the light it measures, which
++/// the exposure the title settles on only shows from afar): the room's light
++/// as it is used, its slow mean, the brightest that was lately, and this
++/// frame's measure with its brightness before the stand-in's own light was
++/// taken off. Read back from the copy the call before made, so some frames old.
++fn said(list: &HostList, pass: &Pass, level: f32) {
++    static EVERY: OnceLock<u64> = OnceLock::new();
++    let every = *EVERY.get_or_init(|| std::env::var("LARP_SAY_AMBIENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
++    if every == 0 {
++        return;
++    }
++    struct Read(ID3D12Resource, u64);
++    // SAFETY: D3D12 objects are free-threaded.
++    unsafe impl Send for Read {}
++    static READ: Mutex<Option<Read>> = Mutex::new(None);
++    const BYTES: u64 = 5 * 16;
++    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
++    if read.is_none() {
++        let Some(host) = host() else { return };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: BYTES,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
++        let mut buffer: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation.
++        let made = unsafe {
++            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
++        };
++        let Some(buffer) = buffer.filter(|_| made.is_ok()) else { return };
++        *read = Some(Read(buffer, 0));
++    }
++    let Some(Read(buffer, calls)) = read.as_mut() else { return };
++    *calls += 1;
++    if *calls % every != 0 {
++        return;
++    }
++    if *calls > every {
++        let mut at = std::ptr::null_mut();
++        // SAFETY: a readback buffer of ours, read whole; what a list still to run copies
++        // into it meanwhile is only a newer value.
++        unsafe {
++            if buffer.Map(0, None, Some(&mut at)).is_ok() && !at.is_null() {
++                let v: [[f32; 4]; 5] = std::ptr::read_unaligned(at.cast());
++                buffer.Unmap(0, None);
++                let luma = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
++                tracing::info!(
++                    level,
++                    room = luma(&v[0]),
++                    slow = luma(&v[1]),
++                    lately = luma(&v[2]),
++                    measured = luma(&v[3]),
++                    before_own = v[3][3],
++                    "indirect light stand-in: its own numbers (brightness; LARP_SAY_AMBIENT)"
++                );
++            }
++        }
++    }
++    list.keep(&*buffer);
++    let l = &list.list;
++    let turn = |from, to| D3D12_RESOURCE_BARRIER {
++        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++        Anonymous: D3D12_RESOURCE_BARRIER_0 {
++            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                // SAFETY: a borrowed pointer the barrier does not release (ManuallyDrop).
++                pResource: unsafe { std::mem::transmute_copy(&pass.cells) },
++                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                StateBefore: from,
++                StateAfter: to,
++            }),
++        },
++        ..Default::default()
++    };
++    // SAFETY: an open list that keeps both buffers; the cells are in unordered access
++    // from the dispatches just recorded, and are put back.
++    unsafe {
++        l.ResourceBarrier(&[turn(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++        l.CopyBufferRegion(&*buffer, 0, &pass.cells, CELLS * 16, 16);
++        l.CopyBufferRegion(&*buffer, 16, &pass.cells, (2 * CELLS + 1) * 16, 48);
++        l.ResourceBarrier(&[turn(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn settings() {
++        let unset = Set::Estimate(0.8);
++        assert_eq!(parse("", unset), unset);
++        assert_eq!(parse("", Set::Off), Set::Off);
++        assert_eq!(parse("off", unset), Set::Off);
++        assert_eq!(parse("0", unset), Set::Off);
++        assert_eq!(parse("0.8", Set::Off), Set::Estimate(0.8));
++        assert_eq!(parse("constant:0.3", unset), Set::Constant(0.3));
++        assert_eq!(parse("constant:nan", unset), Set::Off);
++    }
++
++    #[test]
++    fn roles_by_name() {
++        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
++        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
++        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
++        assert_eq!(role(b"CS_TemporalResolve"), None);
++    }
++
++    /// Every pass compiles with the system's compiler.
++    #[test]
++    fn the_passes_compile() {
++        for (part, entry) in [
++            ("KEEP", s!("keep")),
++            ("KEEP", s!("mean")),
++            ("PLACE", s!("place")),
++            ("GATHER", s!("gather")),
++            ("RAISE", s!("raise")),
++            ("AIR", s!("clear_air")),
++        ] {
++            compile(&format!("#define {part}\n#define ROOM_SHARE 0.9\n{SOURCE}"), entry, s!("cs_5_1")).expect(part);
++        }
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 875f269..641a262 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -183,6 +183,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+ | `LARP_AMBIENT_FILL_SWEEP` | `1` | unset | The ambient fill steps through 0, 0.1, 0.15, 0.2 and 0.3, four seconds each, shown in the window's title: for choosing one by eye. |
+ | `LARP_AMBIENT_FLOOR` | `<value>` (`0`: none) | `0.1` | The least the ambient fill is, given as what it shows on the screen (linear, before the tone curve, times the pixel's colour squared) with the title's exposure as far open as it goes: in the scene's units the value over 2 to the exposure's upper bound (`LARP_EXPOSURE_CEILING`). The exposure cannot open over it, and where a scene is lit enough for the exposure to close it fades to nothing. Without it a room had no light at all wherever the camera held no lit surface, the fill being a share of the light in view alone. |
+ | `LARP_AMBIENT_FLOOR_SWEEP` | `1` | unset | The floor steps through 0, 0.05, 0.1, 0.2 and 0.4, four seconds each, shown in the window's title (`piso`): for choosing one by eye. |
++| `LARP_AMBIENT` | `0`, a share (`0.12`), `constant:<level>` | `0.12` on a host without ray tracing, off elsewhere | The indirect light stand-in (`docs/indirect-lighting.md`): the share of its estimate of the bounced light that is written behind the screen probes' temporal resolve. `0` turns it off: the exposure ceiling and the ambient fill are then as before. |
++| `LARP_AMBIENT_LIMITS` | `<low>,<high>,<floor>` (`0`: none) | `0.6,1.6,0.25` | The stand-in's room light stays between `low` and `high` times its mean over about a minute, and no lower than `floor` times the brightest that mean was lately. |
++| `LARP_AMBIENT_ROOM` | `0` to `1` | `0.9` | How much of a place's light is the room's as the last seconds showed it, rather than of the surfaces on screen around it: more holds the light steadier as the view turns. |
++| `LARP_AMBIENT_MOST` | a multiple (`0`: all stays) | `4` | The most of what the title's resolve left that stays, as a multiple of the stand-in's light there. |
++| `LARP_AMBIENT_AIR` | a multiple | unset (the title's) | The most the air scatters, as a multiple of the light around. |
++| `LARP_AMBIENT_LIVE` | `<file>` | unset | The stand-in's settings read again from a file every quarter second while the game runs (`level=`, `limits=`, `restart=`): for tuning. |
++| `LARP_SAY_AMBIENT` | `<frames>` | unset | The stand-in's own numbers in the log once in that many frames (the room's light, its slow mean, this frame's measure). |
++| `LARP_CLEAR_BEFORE_RUN` | `0`, `1` | on on a host without ray tracing | The water's reflection colour is cleared before its sky pass (`8673201660135e58`). |
+ | `LARP_RT_RESOLVES` | `1` | unset | On a host without ray queries the pipelines of `CS_RaytracingResolve_*` (the shading of ray-traced reflections' hits) are left out and the reflections' colour is cleared behind its spatial filter each frame: there are no hits there, and those passes shaded the stale hits other scenes left (sparkling eyes, a beach in glasses). `1` keeps them, as before. |
+ | `LARP_RT_MISS_SCALE` | `<scale>` | `0.25` | On a host without ray queries: what the reflection of rays that miss keeps (every reflected ray misses there and reflects the sky, so eyes in a room's shadow shone). Applied behind `CS_RayMiss`, ahead of the screen-space reflections, which stay whole. |
+ | `LARP_RT_MISS_SWEEP` | `1` | unset | The misses' reflection scale steps through 0, 0.25, 0.5 and 1, four seconds each, shown in the window's title: for choosing one by eye. |
+diff --git a/docs/indirect-lighting.md b/docs/indirect-lighting.md
+new file mode 100644
+index 0000000..35d360c
+--- /dev/null
++++ b/docs/indirect-lighting.md
+@@ -0,0 +1,47 @@
++# Indirect light without ray tracing
++
++By icy, for the RX 5700 XT: one change cherry-picked from my own unpublished build onto
++LumeGX 1.0.8.
++
++## The problem
++
++The title lights rooms with ray-traced bounce light. On a card without ray tracing every ray misses: rooms
++get no bounce light (black walls, only the window lit), and the title's auto exposure then opens up or closes
++down to make up for it, which puts the windows, the sky and the phone's screen wrong too.
++
++## What is added
++
++| Piece | Where | Switch |
++|---|---|---|
++| **The stand-in for bounce light.** Behind `CS_CacheScreenSpaceRadiance` it measures the lit picture in 64 x 36 cells and keeps a slow memory of how bright the room is. Behind `CS_ScreenProbes_TemporalResolve` it writes an estimate of the bounced light into the title's own diffuse light (160 x 90 points, taken between them by depth, shaded in creases). | `crates/larp-gpu/src/standin.rs`; hooked after a dispatch in `crates/larp-gpu/src/draw.rs` (`State::standin`); the two programs are known by name (`Shader::standin`, `pipeline.rs`) | `LARP_AMBIENT` (default 0.12 without ray tracing; `0` off) |
++| **Room memory rules** inside the stand-in: the light rises fast and falls slowly (looking at a wall does not darken the room), stays within 0.6 to 1.6 times its slow mean, never under a quarter of the brightest lately, and a change of 8 times that lasts 240 frames counts as a new place. | `standin.rs`, `mean()` in its HLSL | `LARP_AMBIENT_LIMITS`, `LARP_AMBIENT_ROOM` |
++| **The first 120 frames are not measured.** After a load they read about 13 times too bright and held the room too bright for a minute. | `standin.rs`, `after()` | none |
++| **The water's reflection colour is cleared before its sky pass** (`8673201660135e58`): texels that pass does not write were read as neighbours by the water's temporal resolve with whatever the memory held (green streaks at some render sizes). | `crates/larp-gpu/src/blackout.rs`; `State::clear_before_run` in `draw.rs` | `LARP_CLEAR_BEFORE_RUN` |
++
++With the stand-in on, two things of this tree step back unless asked for by their own switches: the exposure
++ceiling (`LARP_EXPOSURE_CEILING`) is off, and the ambient fill is not drawn (its measures stay: the holds on
++particles and reflections read them). `LARP_AMBIENT=0` gives the lighting as it was before this branch.
++
++## Measured (RX 5700 XT, Series X profile, 2560x1440, the title's own upscaler)
++
++Controlled A-B testing on 1.0.8, the same save and view with and without this change, one run each.
++
++| Scene | 1.0.8 | With this change | Picture |
++|---|---|---|---|
++| Indoor environment (Jason's house in Key Lento), 09:08 | 37.3 to 39.1 ms at 7,100 to 7,300 draws | 38.3 to 40.0 ms at 7,200 to 7,450 draws | 1.0.8: the room black, only the window lit. With this change: walls, bed and character lit |
++| Terrace at night, 22:00 | 36.7 to 38.1 ms at 6,700 to 6,900 draws | 36.2 to 37.4 ms at 6,450 to 6,650 draws | the same in both |
++
++## Known and open
++
++- The view behind the raised phone goes dark indoors: the stand-in sees less of the window and its room
++  light falls to about a third within half a minute.
++- Indoors with a window in view, exposure and the stand-in's strength are tied (exposure is about
++  0.0034 / strength). 0.12 was chosen so that interiors expose like a camera indoors. It is not a physical model.
++- Not tried on 1.0.8: daylight outdoors, sunset, the phone, walking, driving, the town, a moving camera.
++- Not ported from that build: declining alpha ray candidates in `03e3e26783a5799b`, and telling the title it
++  has no ray tracing (this tree makes every ray site a miss instead).
++
++## Lineage
++
++The stand-in is derived from VIctory-RDNA1-Hybrid (GPL-3.0-or-later) and beloooo's VIctory-Belobug-AMD
++(where the stand-in can go and in which images); the notes at the top of `standin.rs` name the commits.
+-- 
+2.56.1.windows.1
+

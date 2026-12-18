@@ -1,0 +1,12 @@
+{
+  "name": "LumeGX Community Patch 1.0",
+  "release": "CommunityPatch-1.0",
+  "status": "superseded by v1.1",
+  "base": {
+    "name": "LumeGX 1.0.8",
+    "repo": "https://github.com/gabztoo/LumeGX-RDNA1",
+    "commit": "d9b9e5e787613f529fd77745aad0505a9972d2c5"
+  },
+  "patches": "source/patches/v1.0",
+  "tree": "f35359d15abe3202e2cfe3bf072f5162303194f2"
+}

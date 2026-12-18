@@ -1,0 +1,1520 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SonicRaT <rat@sonicrat.org>
+Date: Tue, 15 Dec 2026 18:56:46 -0800
+Subject: [PATCH 7/9] GPU layer: local shadow hold with its counter and trace,
+ late depth copies back, upscaler exposure guard
+
+---
+ apps/larp/src/hooks.rs             | 178 ++++++++++++
+ apps/larp/src/run.rs               |   1 +
+ crates/larp-game/src/hooks.rs      |  77 +++++
+ crates/larp-gpu/src/barriers.rs    |  38 ++-
+ crates/larp-gpu/src/cardzones.rs   |   1 +
+ crates/larp-gpu/src/dlss.rs        |  39 ++-
+ crates/larp-gpu/src/host.rs        | 381 +++++++++++++++++++++++--
+ crates/larp-gpu/src/lib.rs         |   2 +
+ crates/larp-gpu/src/list.rs        |   4 +-
+ crates/larp-gpu/src/resource.rs    |  28 ++
+ crates/larp-gpu/src/shadowslots.rs | 442 +++++++++++++++++++++++++++++
+ crates/larp-hle/src/lib.rs         |   1 +
+ 12 files changed, 1162 insertions(+), 30 deletions(-)
+ create mode 100644 crates/larp-gpu/src/shadowslots.rs
+
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 477ca97..4dfd002 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -2400,6 +2400,184 @@ pub fn population(blake3_hex: &str, base: usize) {
+     larp_hle::population::mark_hooked(ok);
+ }
+ 
++/// The image's base and the shadow choice's table, for [`local_shadows_task`].
++static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows)> = std::sync::OnceLock::new();
++
++/// In place of the task that runs the shadow manager's update and returns 1:
++/// the layer's cap is written first if one is set (the title writes its own
++/// when the settings are applied), then the update runs, then its slots and
++/// the lights that wanted one are counted (`larp_hle::shadowslots`), and the
++/// hold and the trace are told.
++extern "system" fn local_shadows_task() -> u8 {
++    use larp_game::hooks::{SLOT_FLAGS_AT, SLOT_KEY_AT, SLOT_SIZE, SLOTS};
++    use larp_hle::shadowslots as ss;
++    let Some(&(base, t)) = LOCAL_SHADOWS.get() else {
++        return 1;
++    };
++    // SAFETY: the table is for this image, mapped at `base`: the cap is a byte of its data and
++    // the update a function with no arguments.
++    unsafe {
++        if let Some(cap) = ss::cap() {
++            ((base + t.cap) as *mut u8).write_volatile(cap);
++        }
++        let update: extern "system" fn() = std::mem::transmute(base + t.update);
++        update();
++    }
++    if !ss::on() && ss::hold().is_none() {
++        return 1;
++    }
++    // SAFETY: the update just ran on this thread, which alone writes its slots and lists; the
++    // list's entries are its count of 24-byte records.
++    unsafe {
++        let mut slots = [ss::Slot::default(); SLOTS];
++        for (i, s) in slots.iter_mut().enumerate() {
++            let slot = base + t.slots + i * SLOT_SIZE;
++            let flags = ((slot + SLOT_FLAGS_AT) as *const u32).read();
++            if flags & 1 != 0 {
++                *s = ss::Slot {
++                    key: ((slot + SLOT_KEY_AT) as *const u64).read(),
++                    tier: ((slot + SLOT_TIER_AT) as *const u8).read(),
++                    flags,
++                };
++            }
++        }
++        let index = ((base + t.wanting_index) as *const u32).read() as usize & 1;
++        let list = base + t.wanting + 16 * index;
++        let entries = (list as *const usize).read();
++        let count = if entries == 0 { 0 } else { ((list + 8) as *const u16).read() as usize };
++        let states: Vec<(u64, u32)> = (0..count)
++            .map(|i| {
++                let e = entries + 24 * i;
++                ((e as *const u64).read(), ((e + 0xC) as *const u32).read())
++            })
++            .collect();
++        if ss::on() {
++            ss::note(&slots, states.iter().copied(), ((base + t.cap) as *const u8).read());
++        }
++        ss::after_update(&slots, &states, ((base + t.cut) as *const u8).read() != 0);
++    }
++    1
++}
++
++/// Offset in a slot record of its tier (u8, the update's per-rank pick).
++const SLOT_TIER_AT: usize = 0x254;
++
++/// The light score as it was (title+0x3281320).
++static ORIG_SHADOW_SCORE: AtomicUsize = AtomicUsize::new(0);
++
++/// The score's arguments, passed through unchanged (stack ones whole, as
++/// eight-byte words), its result in xmm0.
++type ShadowScore =
++    extern "system" fn(usize, usize, usize, usize, usize, *mut u8, *mut u8, *mut f32, u64, u64, u64, u64, u64, u64, usize) -> f32;
++
++/// The score of one light that wants a shadow: the title's, then for the
++/// trace its inputs are kept (`larp_hle::shadowslots::scored`), and with the
++/// hold a light that got its slot less than the hold ago and is still in
++/// view is ranked above the others (`held_score`).
++#[allow(clippy::too_many_arguments)]
++extern "system" fn local_shadow_score(
++    light: usize,
++    camera: usize,
++    view: usize,
++    view2: usize,
++    at2: usize,
++    in_view: *mut u8,
++    in_view2: *mut u8,
++    distance: *mut f32,
++    a9: u64,
++    last: u64,
++    a11: u64,
++    a12: u64,
++    a13: u64,
++    a14: u64,
++    rooms: usize,
++) -> f32 {
++    use larp_hle::shadowslots as ss;
++    // SAFETY: placed only with the slot holding the function as it was, of this type.
++    let original: ShadowScore = unsafe { std::mem::transmute(ORIG_SHADOW_SCORE.load(Ordering::Acquire)) };
++    let raw = original(light, camera, view, view2, at2, in_view, in_view2, distance, a9, last, a11, a12, a13, a14, rooms);
++    // SAFETY: the update passes its scene light and its own out-values, written by the call.
++    let (key, seen) = unsafe { (((light + 0x340) as *const u64).read(), in_view.read() & 1 != 0) };
++    let score = ss::held_score(key, seen, raw);
++    if ss::churn_trace()
++        && let Some(&(base, t)) = LOCAL_SHADOWS.get()
++    {
++        #[repr(C, align(32))]
++        struct Scratch([f32; 16]);
++        let (mut out, mut scratch) = (Scratch([0.0; 16]), Scratch([0.0; 16]));
++        // SAFETY: the title's own reads on the same light, view and room ids as the score's,
++        // into our scratch; they write nothing else.
++        let (cover, room, d) = unsafe {
++            if seen {
++                let cover: extern "system" fn(*mut Scratch, usize, usize, *mut Scratch) -> u64 =
++                    std::mem::transmute(base + t.cover);
++                cover(&mut out, light, view, &mut scratch);
++            }
++            let same: extern "system" fn(usize, u32) -> u8 = std::mem::transmute(base + t.same_room);
++            (out.0[0], same(rooms, ((light + 0x348) as *const u32).read()) & 1 != 0, distance.read())
++        };
++        ss::scored(ss::Scored {
++            key,
++            score,
++            raw,
++            distance: d,
++            cover,
++            in_view: seen,
++            room,
++            last: last as u8 != 0,
++            rank: 0,
++            // SAFETY: the scene light's cached map index.
++            cache: unsafe { ((light + 0x354) as *const i32).read() },
++        });
++    }
++    score
++}
++
++/// Replaces the task of the local lights' shadow choice in the image at
++/// `base`, if it is a build we have it for and the choice is watched
++/// (`LARP_CARD_TIMES`), capped by the layer (`LARP_LOCAL_SHADOW_CAP`) or
++/// held (`LARP_SHADOW_HOLD`); the light score is detoured for the trace
++/// (`LARP_SHADOW_CHURN_TRACE`) and the hold. Call before the title runs.
++pub fn local_shadows(blake3_hex: &str, base: usize) {
++    use larp_hle::shadowslots as ss;
++    let scores = ss::churn_trace() || ss::hold().is_some();
++    if !ss::on() && ss::cap().is_none() && !scores {
++        return;
++    }
++    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.local_shadows) else {
++        tracing::warn!("hook: none for this build (local shadow choice): not counted, cap as the title's, no trace or hold");
++        return;
++    };
++    let _ = LOCAL_SHADOWS.set((base, t));
++    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
++    // the call; the replacement does what the task did (the update, then 1) and no title code
++    // runs yet.
++    match unsafe { larp_loader::replace(base + t.task.rva, t.task.entry, local_shadows_task as *const () as usize) } {
++        Ok(()) => tracing::info!(
++            "hook: local shadow choice at title+{:#x} (counted: {}, cap: {}, trace: {}, hold: {})",
++            t.task.rva,
++            ss::on(),
++            ss::cap().map_or("the title's".to_owned(), |n| n.to_string()),
++            ss::churn_trace(),
++            ss::hold().map_or("off".to_owned(), |ms| format!("{ms} ms")),
++        ),
++        Err(e) => {
++            tracing::warn!("hook: local shadow choice at title+{:#x} not replaced: {e}", t.task.rva);
++            return;
++        }
++    }
++    if scores {
++        let s = t.score;
++        // SAFETY: exact verified prologue (eight pushes) in the mapped image before title execution.
++        match unsafe {
++            larp_loader::detour(base + s.rva, s.entry, s.rip_relative, local_shadow_score as *const () as usize, &ORIG_SHADOW_SCORE)
++        } {
++            Ok(()) => tracing::info!("hook: local shadow score at title+{:#x}", s.rva),
++            Err(e) => tracing::warn!("hook: local shadow score at title+{:#x} not placed (no trace, no hold): {e}", s.rva),
++        }
++    }
++}
++
+ /// Mip streaming's decisions as they were, for the diagnostics counts
+ /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
+ /// records' expiry, handle release, record init, owner band (the swap-in's
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 1951099..99c1ad2 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -236,6 +236,7 @@ pub fn run(
+     crate::hooks::lod_scale(&hash, image.base());
+     crate::hooks::first_person(&hash, image.base());
+     crate::hooks::population(&hash, image.base());
++    crate::hooks::local_shadows(&hash, image.base());
+     crate::hooks::rain_height_range(&hash, image.base());
+     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
+     // SAFETY: the mapped title image; no title thread runs yet.
+diff --git a/crates/larp-game/src/hooks.rs b/crates/larp-game/src/hooks.rs
+index 59455ef..dadad25 100644
+--- a/crates/larp-game/src/hooks.rs
++++ b/crates/larp-game/src/hooks.rs
+@@ -1326,6 +1326,7 @@ pub struct Hooks {
+     pub audio_mix_unlock: Option<AudioMixUnlock>,
+     pub first_person: Option<FirstPerson>,
+     pub population: Option<Population>,
++    pub local_shadows: Option<LocalShadows>,
+     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
+     /// alignment each function that uploads a constant buffer passes to
+     /// the transient pool's allocator for it: the deferred uploads
+@@ -2084,8 +2085,84 @@ const HOOKS: &[Hooks] = &[Hooks {
+             rip_relative: &[4],
+         },
+     }),
++    local_shadows: Some(LocalShadows {
++        // sub rsp, 28h; call update; mov al, 1; add rsp, 28h; ret.
++        task: Function {
++            rva: 0x151_8420,
++            entry: &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x07, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3],
++            rip_relative: &[],
++        },
++        update: 0x151_8430,
++        slots: 0x84B_E240,
++        wanting: 0x849_C0B0,
++        wanting_index: 0x849_C0D0,
++        cap: 0x6AD_D8F4,
++        // Eight pushes.
++        score: Function {
++            rva: 0x328_1320,
++            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
++            rip_relative: &[],
++        },
++        cover: 0x4F1_C930,
++        same_room: 0x4F1_C8F0,
++        cut: 0x84A_1025,
++    }),
+ }];
+ 
++/// The local lights' shadow choice (`apps/larp` `hooks::local_shadows`,
++/// `larp_gpu::shadowslots`). The shadow manager's update scores the lights
++/// in view that want a shadow (size over distance, times their screen
++/// cover to the 1/4, and flag terms; 15 % more for one shadowed last frame),
++/// sorts them and gives the first ones a slot, at most the cap less a few
++/// kept back (title+0x1518430: the gather, two sorts, the slot loop).
++#[derive(Debug, Clone, Copy)]
++pub struct LocalShadows {
++    /// The task that runs the update and returns 1, replaced whole.
++    pub task: Function,
++    /// Offset in the image of the update (no arguments, its result unread).
++    pub update: usize,
++    /// The 20 slot records, [`SLOT_SIZE`] bytes each, of the update just made:
++    /// the light's key (its scene light's +0x340) at [`SLOT_KEY_AT`], flags
++    /// at [`SLOT_FLAGS_AT`] (bit 0 in use); the update zeroes both in the
++    /// slots it leaves free.
++    pub slots: usize,
++    /// Two lists of the lights in view that want a shadow, one an update
++    /// (16 bytes each: the entries' address, their count a u16 at +8), and
++    /// the index (u32) of the list the last update wrote. An entry is 24
++    /// bytes: the light's key at +0, its state (u32) at +0xC (read as 0 on, 1
++    /// fading in, 2 off, 3 fading out), its fade (u8) at +0x14.
++    pub wanting: usize,
++    pub wanting_index: usize,
++    /// The cap (u8): 16, 12 at the lowest local shadow quality, set when the
++    /// settings are applied.
++    pub cap: usize,
++    /// The score of one light, called by the update for each light that
++    /// wants a shadow (title+0x3281320), detoured for the trace and the hold
++    /// (`apps/larp` `hooks::local_shadow_score`). Arguments: the light, the
++    /// camera's position, the view, a second view (or null), its position,
++    /// out: in view (u8), out: in the second view (u8), out: the distance
++    /// (f32), a float, in last update's list and not off (u8), four flags,
++    /// the camera's room ids; the score is returned in xmm0.
++    pub score: Function,
++    /// The light's screen cover (out: f32 at +0, the light, the view, 32
++    /// bytes of scratch), as the score reads it before the 1/4 power.
++    pub cover: usize,
++    /// Whether the light (its room id, +0x348) is in the camera's room (the
++    /// score's room ids), the score's x1.3 test.
++    pub same_room: usize,
++    /// The camera-cut byte the view setup writes before the update: 1 when
++    /// the camera moved 0.84 m or turned 8 degrees since the last update,
++    /// or changed interior. Then the update forgets last update's list (no
++    /// x1.15 margin, no fades, states start over).
++    pub cut: usize,
++}
++
++/// The slots of [`LocalShadows::slots`], their size and fields.
++pub const SLOTS: usize = 20;
++pub const SLOT_SIZE: usize = 752;
++pub const SLOT_KEY_AT: usize = 0x238;
++pub const SLOT_FLAGS_AT: usize = 0x240;
++
+ /// The title's first-person view, which no control of its reaches
+ /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
+ /// car (2026-12-04, under another layer, from the same hook). What did not
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index c3b2813..0fc83ad 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -601,8 +601,9 @@ pub(crate) struct Read {
+     /// `copies`, its twin and the entry's subresource range. The twin is
+     /// given what the depth texture holds behind the first kind, the depth
+     /// texture what the twin holds ahead of the second (not where the
+-    /// other layout is UNDEFINED: nothing is held).
+-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
++    /// other layout is UNDEFINED: nothing is held). Last, the host layout
++    /// the entry leaves the depth texture in.
++    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
+     /// Depth textures with twins (places in `copies`) an entry discards or
+     /// takes from or to UNDEFINED: their twins are no longer known to hold
+     /// what they do (`crate::host::HostList::twin_forget`).
+@@ -841,9 +842,9 @@ impl Read {
+                 self.forget.push(at);
+             }
+             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+-                self.twins.push((true, at, twin, r.sub));
++                self.twins.push((true, at, twin, r.sub, after.0));
+             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+-                self.twins.push((false, at, twin, r.sub));
++                self.twins.push((false, at, twin, r.sub, after.0));
+             }
+         }
+         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
+@@ -1124,13 +1125,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+         #[cfg(feature = "diagnostics")]
+         stated(list, read);
+         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
++            let discard = ends_contents(texture.sub, texture.layout, texture.flags);
++            list.stated(&read.copies[at], texture.sub, texture.layout[1], says, discard);
+         }
+         for at in &read.forget {
+             list.twin_forget(Some(&read.copies[*at]));
+         }
+-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+-            list.twin_out(&read.copies[*at], twin, *sub);
++        for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
++            list.twin_out(&read.copies[*at], twin, *sub, *layout);
+         }
+         if !(read.kept.is_empty() && read.textures.is_empty()) {
+             if !read.kept.is_empty() {
+@@ -1146,7 +1148,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+             #[cfg(feature = "diagnostics")]
+             recorded(list, stats::SITE_TITLE);
+         }
+-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
++        for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
+             list.twin_in(&read.copies[*at], twin, *sub);
+         }
+         // (The list holds the textures from here: `HostList::stated`.)
+@@ -1158,6 +1160,26 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+     })
+ }
+ 
++/// Whether a texture entry with range `sub`, host layouts `layout` and
++/// flags `flags` ends what the whole texture holds: from or to UNDEFINED,
++/// or with the discard flag (`crate::host` `LateBack`).
++fn ends_contents(sub: [u32; 6], layout: [u32; 2], flags: u32) -> bool {
++    sub == WHOLE && (layout[0] == LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED || flags & 1 != 0)
++}
++
++#[cfg(test)]
++#[test]
++fn whole_undefined_or_discard_ends_contents() {
++    let u = LAYOUT_UNDEFINED;
++    assert!(ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
++    assert!(ends_contents(WHOLE, [u, LAYOUT_UNORDERED_ACCESS], 1));
++    assert!(ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 1));
++    assert!(!ends_contents(WHOLE, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], 0));
++    assert!(!ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ], 0));
++    // A range ends what that range holds only.
++    assert!(!ends_contents([0, 1, 0, 1, 0, 1], [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
++}
++
+ const SYNC_RENDER_TARGET: u32 = 0x40;
+ const ACCESS_RENDER_TARGET: u32 = 0x8;
+ const SYNC_CLEAR_UAV: u32 = 0x8000;
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index f52a505..62b4a8f 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -997,6 +997,7 @@ pub(crate) fn report() {
+     }
+     crate::framewaits::report(frames);
+     crate::tablefill::report(frames);
++    crate::texture::volume_report(frames);
+     crate::descriptor::stage::ways::report(frames);
+     if !stood.is_empty() {
+         tracing::info!(
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 9bbf182..092c2b7 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -839,6 +839,43 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
+ static RESETS: AtomicU64 = AtomicU64::new(0);
+ static SKIPPED: AtomicU64 = AtomicU64::new(0);
+ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
++/// Since the last frame-rate line: pre-exposures refused by [`pre_exposure_passed`].
++static BAD_EXPOSURE: AtomicU64 = AtomicU64::new(0);
++
++/// `LARP_EXPOSURE_GUARD` (default on; `0` or `off`: only 0 is refused, as before): a
++/// pre-exposure that is not finite or not above 0 goes to the upscaler as 1, as 0 always
++/// has. The upscaler divides the colour by it; such a value would scale a whole frame's
++/// history.
++fn exposure_guard() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let v = std::env::var("LARP_EXPOSURE_GUARD").unwrap_or_default();
++        let v = v.trim();
++        !(v == "0" || v.eq_ignore_ascii_case("off"))
++    })
++}
++
++/// The pre-exposure the upscaler is given for the title's `v`: 1 for 0 and, with
++/// [`exposure_guard`], for any value not finite or below 0 (counted, [`BAD_EXPOSURE`]).
++fn pre_exposure_passed(v: f32) -> f32 {
++    if v == 0.0 {
++        return 1.0;
++    }
++    if exposure_guard() && !(v.is_finite() && v > 0.0) {
++        BAD_EXPOSURE.fetch_add(1, Relaxed);
++        return 1.0;
++    }
++    v
++}
++
++/// The frame-rate line's end with [`exposure_guard`]: the pre-exposures refused since the
++/// last line.
++pub(crate) fn exposure_line() -> String {
++    if !exposure_guard() {
++        return String::new();
++    }
++    format!("; upscaler pre-exposures refused (LARP_EXPOSURE_GUARD) {}", BAD_EXPOSURE.swap(0, Relaxed))
++}
+ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ /// The last dispatch's render and output size.
+ static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+@@ -1416,7 +1453,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             map.set_f32(c"Sharpness", 0.0);
+             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
++            map.set_f32(c"DLSS.Pre.Exposure", pre_exposure_passed(pre_exposure));
+             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+             // SAFETY: an open host list, a live feature and its map.
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 622ae76..78396f9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2304,6 +2304,10 @@ pub(crate) struct HostList {
+     /// of the list (`LARP_TWIN_KEEP`, [`TwinKept`]); `has_twin_kept`: any.
+     twin_kept: Mutex<Vec<TwinKept>>,
+     has_twin_kept: std::sync::atomic::AtomicBool,
++    /// Copies of colour twins back into their depth textures left for
++    /// later (`LARP_TWIN_LATE`, [`LateBack`]); `has_late`: any.
++    late: Mutex<Vec<LateBack>>,
++    has_late: std::sync::atomic::AtomicBool,
+     /// The pass that draws a depth plane's twin into the plane was
+     /// recorded and left the list with its own heap, graphics root
+     /// signature, pipeline, target, viewport, scissor and topology
+@@ -2326,12 +2330,17 @@ pub(crate) struct HostList {
+     /// this list ends, copying the textures read through readback buffers
+     /// that it wrote, made when it is first needed.
+     behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+-    /// The leases of the allocators the list, its prelude and its list
+-    /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
+-    /// [`LEASE_BEHIND`]), held until that recording is done with: the list
+-    /// is opened again, given back ([`HostList::release`]) or dropped. The
+-    /// list's is `None` once given back: it holds nothing to run then.
+-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
++    /// `LARP_TWIN_LATE`: the list that runs just before this one with the
++    /// copies of twins into depth textures that this list is the first to
++    /// need ([`HostList::late_before`]), made when first needed.
++    late_side: OnceLock<Option<ID3D12GraphicsCommandList>>,
++    /// The leases of the allocators the list, its prelude, its list
++    /// behind and its late copies were last recorded from ([`LEASE_LIST`],
++    /// [`LEASE_PRELUDE`], [`LEASE_BEHIND`], [`LEASE_LATE`]), held until
++    /// that recording is done with: the list is opened again, given back
++    /// ([`HostList::release`]) or dropped. The list's is `None` once given
++    /// back: it holds nothing to run then.
++    leases: Mutex<[Option<crate::allocators::Lease>; 4]>,
+     /// The pipelines the list binds, for reports of slow submissions.
+     pipelines: Mutex<std::collections::BTreeSet<String>>,
+     /// The work its indirect executions may still do (`indirect`): a
+@@ -2408,6 +2417,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+ const LEASE_LIST: usize = 0;
+ const LEASE_PRELUDE: usize = 1;
+ const LEASE_BEHIND: usize = 2;
++const LEASE_LATE: usize = 3;
+ 
+ /// Timestamps per list (diagnostics); commands past them are not timed.
+ #[cfg(feature = "diagnostics")]
+@@ -2460,11 +2470,16 @@ struct Named {
+     /// A command of the list writes it, or a barrier of the title's in the
+     /// list takes it to a layout the title writes it in.
+     write: bool,
++    /// The list's first naming of it is a barrier entry of the whole
++    /// texture that ends what it holds: from or to UNDEFINED, or with the
++    /// discard flag ([`HostList::stated`]). What the commands before wrote
++    /// to it is read by nothing after.
++    discarded_first: bool,
+ }
+ 
+ impl Named {
+     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
+-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
++        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, discarded_first: false }
+     }
+ }
+ 
+@@ -2502,6 +2517,78 @@ impl TwinKept {
+ const TWIN_COLOUR: u8 = 1;
+ const TWIN_PLANE: u8 = 2;
+ 
++/// `LARP_TWIN_LATE`: a copy of a colour twin back into its depth texture
++/// (one plane, whole, by `CopyResource`) that the list left out where the
++/// title's entry took the texture out of unordered access
++/// ([`HostList::twin_late`]). It is made before the first later command
++/// that names the texture, in this list ([`HostList::late_named`]) or,
++/// once the list is submitted, in a list of the layer's ahead of the
++/// first list submitted after it that names the texture
++/// ([`HostList::late_before`]); it is never made if that first naming
++/// ends what the texture holds (an entry of the whole texture from or to
++/// UNDEFINED, or with the discard flag).
++///
++/// Why that is enough: shaders write a twin only through unordered views
++/// of its depth texture, in a layout the title's barriers name the texture
++/// into; the texture is read only by commands that name it (a depth bind,
++/// a copy, a view bound for a draw, `HostList::uses`) or in a layout a
++/// barrier of the title's names it into (`HostList::stated`). A texture
++/// that shares memory in the title's alias pool with another is put back to
++/// UNDEFINED by the barrier that takes the other into use
++/// (`crate::poolheap`), which names it. Depth textures have no readback
++/// buffer (`crate::copyback::buffers::texture_buffer`).
++struct LateBack {
++    depth: std::sync::Arc<crate::resource::HostTexture>,
++    twin: std::sync::Arc<crate::resource::Twin>,
++    /// The host layout the title's entry left the texture in.
++    layout: u32,
++}
++
++/// The [`LateBack`] copies of the lists submitted that no list submitted since
++/// named the texture of, with the host queue of the list that left each
++/// out. Taken under the submission lock (`Host::submit`).
++static LATE_PENDING: Mutex<Vec<(LateBack, usize)>> = Mutex::new(Vec::new());
++/// True when [`LATE_PENDING`] may be non-empty.
++static LATE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// What a submitted list's first naming of a depth texture with a
++/// pending [`LateBack`] copy does with it: the copy is made ahead of the list,
++/// left out (the naming ends what the texture holds), or neither (the
++/// list does not name it).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LateFate {
++    Make,
++    LeaveOut,
++    Keep,
++}
++
++/// [`LateFate`] of a pending copy left out on host queue `from`, for a list
++/// on queue `queue` whose first naming of the texture is `first` (`None`:
++/// no naming; `Some(true)`: one that ends what it holds). The copy is left
++/// out only on the queue that left it out: the order between the queues is
++/// the title's fences', which a submission does not show.
++fn late_fate(first: Option<bool>, from: usize, queue: usize) -> LateFate {
++    match first {
++        None => LateFate::Keep,
++        Some(true) if from == queue => LateFate::LeaveOut,
++        Some(_) => LateFate::Make,
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn late_copies_wait_for_their_first_reader() {
++    // Not named: still pending.
++    assert_eq!(late_fate(None, 0, 0), LateFate::Keep);
++    assert_eq!(late_fate(None, 0, 1), LateFate::Keep);
++    // Named first by an entry that ends what it holds, on the same queue.
++    assert_eq!(late_fate(Some(true), 0, 0), LateFate::LeaveOut);
++    // Named first by anything else, or from the other queue: made.
++    assert_eq!(late_fate(Some(false), 0, 0), LateFate::Make);
++    assert_eq!(late_fate(Some(true), 0, 1), LateFate::Make);
++    assert_eq!(late_fate(Some(false), 1, 0), LateFate::Make);
++}
++
+ #[cfg(test)]
+ #[test]
+ fn twin_kept_written() {
+@@ -6728,13 +6815,16 @@ impl Host {
+                 twins: Mutex::default(),
+                 twin_kept: Mutex::default(),
+                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
++                late: Mutex::default(),
++                has_late: std::sync::atomic::AtomicBool::new(false),
+                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                 heaps_state: std::sync::atomic::AtomicBool::new(false),
+                 uses_changed: std::sync::atomic::AtomicU64::new(0),
+                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                 prelude,
+                 behind: OnceLock::new(),
+-                leases: Mutex::new([lease, None, None]),
++                late_side: OnceLock::new(),
++                leases: Mutex::new([lease, None, None, None]),
+                 pipelines: Mutex::default(),
+                 budget: OnceLock::new(),
+                 card_budget: OnceLock::new(),
+@@ -9883,10 +9973,17 @@ impl Host {
+                 crate::cardzones::discard(list);
+                 crate::hudless::submitted(list.take_hudless());
+             } else {
++                // Copies into depth textures earlier lists left for
++                // later that this one is the first to need
++                // (`LARP_TWIN_LATE`), from the layouts those lists left.
++                if let Some(late) = list.late_before(queue) {
++                    lists.push(Some(late));
++                }
+                 // Its title barriers run, in this order: the layouts they
+                 // leave are the textures' from here.
+                 list.layouts_submitted();
+                 lists.push(list.list.cast().ok());
++                list.late_after(queue);
+                 // Frame generation's colour without the interface: a copy this list recorded
+                 // before the title's interface composite is the frame's (`crate::hudless`).
+                 crate::hudless::submitted(list.take_hudless());
+@@ -10683,7 +10780,7 @@ impl HostList {
+     /// ([`HostList::released`]) until it is opened again.
+     pub(crate) fn release(&self) {
+         self.clear();
+-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
++        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
+     }
+ 
+     /// Whether the list was given back ([`HostList::release`]) and not
+@@ -10742,6 +10839,8 @@ impl HostList {
+         self.dirty.store(false, Ordering::Relaxed);
+         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.twin_forget(None);
++        self.late.lock().unwrap_or_else(|e| e.into_inner()).clear();
++        self.has_late.store(false, Ordering::Relaxed);
+         self.pass_state.store(false, Ordering::Relaxed);
+         self.heaps_state.store(false, Ordering::Relaxed);
+         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+@@ -10786,6 +10885,9 @@ impl HostList {
+     #[cfg_attr(feature = "diagnostics", track_caller)]
+     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+         const DEPTH_STENCIL_FLAG: u32 = 0x2;
++        if self.has_late.load(Ordering::Relaxed) {
++            self.late_named(copy, false);
++        }
+         if wanted & WRITE_STATES != 0
+             && self.has_twin_kept.load(Ordering::Relaxed)
+             && copy.flags() & DEPTH_STENCIL_FLAG != 0
+@@ -10872,10 +10974,25 @@ impl HostList {
+     /// submission ([`HostList::layouts_submitted`]); the list names the
+     /// texture for the order between the host queues ([`Touch`]), as
+     /// written where the entry says so.
+-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
++    /// `discard`: the entry is of the whole texture and ends what it holds
++    /// ([`Named::discarded_first`]).
++    pub(crate) fn stated(
++        &self,
++        copy: &std::sync::Arc<crate::resource::HostTexture>,
++        sub: [u32; 6],
++        layout: u32,
++        written: bool,
++        discard: bool,
++    ) {
++        if self.has_late.load(Ordering::Relaxed) {
++            self.late_named(copy, discard);
++        }
+         {
+             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
++            named
++                .entry(std::sync::Arc::as_ptr(copy) as usize)
++                .or_insert_with(|| Named { discarded_first: discard, ..Named::of(copy) })
++                .write |= written;
+         }
+         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+     }
+@@ -11152,6 +11269,208 @@ impl HostList {
+         }
+     }
+ 
++    /// `LARP_TWIN_LATE`, ahead of a barrier of the title's out of unordered
++    /// access whose copy back is to be made: whether it is left for later
++    /// ([`LateBack`]): a whole texture of one plane, its colour twin copied by
++    /// `CopyResource`, left in a defined layout.
++    fn twin_late(
++        &self,
++        depth: &std::sync::Arc<crate::resource::HostTexture>,
++        twin: &std::sync::Arc<crate::resource::Twin>,
++        sub: [u32; 6],
++        layout: u32,
++    ) -> bool {
++        if !crate::resource::twin_late()
++            || sub != crate::barriers::WHOLE
++            || twin.through.is_some()
++            || twin.plane.is_some()
++            || layout == crate::barriers::LAYOUT_UNDEFINED
++        {
++            return false;
++        }
++        self.holds_twin(twin);
++        {
++            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
++            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
++        }
++        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
++        late.retain(|l| !std::sync::Arc::ptr_eq(&l.depth, depth));
++        late.push(LateBack { depth: depth.clone(), twin: twin.clone(), layout });
++        self.has_late.store(true, Ordering::Relaxed);
++        crate::resource::TWINS_LATE[0].fetch_add(1, Ordering::Relaxed);
++        true
++    }
++
++    /// `LARP_TWIN_LATE`: a command or barrier entry about to be recorded
++    /// names texture `copy`. A copy into it this list left for later is
++    /// made here, ahead of it; or left out where the entry ends what the
++    /// texture holds (`discard`).
++    fn late_named(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, discard: bool) {
++        let taken = {
++            let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
++            let Some(at) = late.iter().position(|l| std::sync::Arc::ptr_eq(&l.depth, copy)) else { return };
++            let taken = late.swap_remove(at);
++            if late.is_empty() {
++                self.has_late.store(false, Ordering::Relaxed);
++            }
++            taken
++        };
++        if discard {
++            crate::resource::TWINS_LATE[2].fetch_add(1, Ordering::Relaxed);
++            return;
++        }
++        self.late_inline(&taken);
++    }
++
++    /// `LARP_TWIN_LATE`, ahead of a legacy aliasing barrier of the title's:
++    /// every copy this list left for later is made.
++    pub(crate) fn late_all(&self) {
++        if !self.has_late.load(Ordering::Relaxed) {
++            return;
++        }
++        let taken = std::mem::take(&mut *self.late.lock().unwrap_or_else(|e| e.into_inner()));
++        self.has_late.store(false, Ordering::Relaxed);
++        for l in &taken {
++            self.late_inline(l);
++        }
++    }
++
++    /// Records the [`LateBack`] copy `l` into this list at this point: the
++    /// texture from the layout the title's entry left it in to the copy's
++    /// and back.
++    fn late_inline(&self, l: &LateBack) {
++        const UNORDERED_ACCESS: u32 = 0x8;
++        const COPY_SOURCE: u32 = 0x800;
++        let [there, back] =
++            crate::barriers::around(&l.depth.texture, crate::barriers::WHOLE, l.layout, crate::barriers::ACCESS_COPY_DEST);
++        crate::cardzones::own(self, "layer: depth textures and their twins");
++        crate::barriers::record_textures(&self.list, &[there]);
++        self.own_use(&l.twin.colour, COPY_SOURCE);
++        record_twin_copy(&self.list, &l.depth, &l.twin, crate::barriers::WHOLE, false);
++        self.own_use(&l.twin.colour, UNORDERED_ACCESS);
++        crate::barriers::record_textures(&self.list, &[back]);
++        self.uses_changed.fetch_add(1, Ordering::Relaxed);
++        crate::resource::TWINS_LATE[1].fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// `LARP_TWIN_LATE`, at this list's submission on host queue `queue`,
++    /// under the submission lock, before its layouts are applied: of the
++    /// copies left for later by the lists submitted before it, those of
++    /// textures this list names, each made in a list of the layer's that
++    /// runs just before this one, or left out where the list's first
++    /// naming ends what the texture holds ([`late_fate`]). A pending copy
++    /// whose texture nothing else holds any more (the title released it
++    /// and no list names it) goes.
++    fn late_before(&self, queue: usize) -> Option<ID3D12CommandList> {
++        if !LATE_ANY.load(Ordering::Relaxed) {
++            return None;
++        }
++        let mut make: Vec<LateBack> = Vec::new();
++        {
++            let mut pending = LATE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
++            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
++            let mut i = 0;
++            while i < pending.len() {
++                let (l, from) = &pending[i];
++                if std::sync::Arc::strong_count(&l.depth) == 1 {
++                    drop(pending.swap_remove(i));
++                    continue;
++                }
++                let first = named.get(&(std::sync::Arc::as_ptr(&l.depth) as usize)).map(|n| n.discarded_first);
++                match late_fate(first, *from, queue) {
++                    LateFate::Keep => i += 1,
++                    LateFate::LeaveOut => {
++                        crate::resource::TWINS_LATE[2].fetch_add(1, Ordering::Relaxed);
++                        drop(pending.swap_remove(i));
++                    }
++                    LateFate::Make => {
++                        let (l, _) = pending.swap_remove(i);
++                        // The layer's copy writes the texture ahead of this
++                        // list: the list names it as written for the order
++                        // between the host queues ([`Touch`]).
++                        if let Some(n) = named.get_mut(&(std::sync::Arc::as_ptr(&l.depth) as usize)) {
++                            n.write = true;
++                        }
++                        make.push(l);
++                    }
++                }
++            }
++            if pending.is_empty() {
++                LATE_ANY.store(false, Ordering::Relaxed);
++            }
++        }
++        if make.is_empty() {
++            return None;
++        }
++        const UNORDERED_ACCESS: u32 = 0x8;
++        const COPY_SOURCE: u32 = 0x800;
++        for l in &make {
++            self.holds_twin(&l.twin);
++        }
++        let Some(list) = self.late_side.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
++            fail(format_args!("no host list for late depth copies"));
++        };
++        // SAFETY: the side list's last submission has finished (this list's
++        // has: a host list is submitted again only after that); the
++        // textures are live (this list names them and holds the twins).
++        let recorded = unsafe {
++            self.open_side(LEASE_LATE, list).and_then(|()| {
++                crate::cardzones::layer(list, false, "layer: depth textures and their twins");
++                for l in &make {
++                    // Every list submitted so far left the texture in its
++                    // layouts: from there to where a copy writes it and back.
++                    let (there, back) = crate::barriers::bracket(&l.depth, crate::barriers::ACCESS_COPY_DEST);
++                    let rest = l.twin.colour.rest().unwrap_or(UNORDERED_ACCESS);
++                    let moves = rest & COPY_SOURCE == 0;
++                    crate::barriers::record_textures(list, &there);
++                    if moves {
++                        list.ResourceBarrier(&[transition(
++                            &l.twin.colour.texture,
++                            D3D12_RESOURCE_STATES(rest as i32),
++                            D3D12_RESOURCE_STATES(COPY_SOURCE as i32),
++                        )]);
++                    }
++                    record_twin_copy(list, &l.depth, &l.twin, crate::barriers::WHOLE, false);
++                    if moves {
++                        list.ResourceBarrier(&[transition(
++                            &l.twin.colour.texture,
++                            D3D12_RESOURCE_STATES(COPY_SOURCE as i32),
++                            D3D12_RESOURCE_STATES(rest as i32),
++                        )]);
++                    }
++                    crate::barriers::record_textures(list, &back);
++                }
++                crate::cardzones::layer_close(list);
++                list.Close()
++            })
++        };
++        if let Err(e) = recorded {
++            fail(format_args!("a host list of late depth copies did not record ({e})"));
++        }
++        self.closed_side(LEASE_LATE);
++        crate::resource::TWINS_LATE[1].fetch_add(make.len() as u64, Ordering::Relaxed);
++        list.cast().ok()
++    }
++
++    /// `LARP_TWIN_LATE`, once this list is taken for submission on host
++    /// queue `queue`: the copies it left for later and did not make are
++    /// pending from here ([`LATE_PENDING`]), each in place of any pending
++    /// for the same texture (none can be: the list named the texture).
++    fn late_after(&self, queue: usize) {
++        if !self.has_late.load(Ordering::Relaxed) {
++            return;
++        }
++        let late = self.late.lock().unwrap_or_else(|e| e.into_inner());
++        let mut pending = LATE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
++        for l in late.iter() {
++            pending.retain(|(p, _)| !std::sync::Arc::ptr_eq(&p.depth, &l.depth));
++            pending.push((LateBack { depth: l.depth.clone(), twin: l.twin.clone(), layout: l.layout }, queue));
++        }
++        if !pending.is_empty() {
++            LATE_ANY.store(true, Ordering::Relaxed);
++        }
++    }
++
+     /// Ahead of a barrier of the title's that takes the subresources `sub`
+     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
+     /// given what the shaders wrote to its twin. A depth plane's twin is
+@@ -11160,11 +11479,16 @@ impl HostList {
+     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
+     /// its own state, which the next draw or dispatch replaces with the
+     /// title's before it sets anything ([`HostList::pass_state_left`]).
++    ///
++    /// `layout`: the host layout the title's entry leaves the texture in.
++    /// With `LARP_TWIN_LATE`, a copy back that the next commands may not
++    /// need is left for later ([`HostList::twin_late`]).
+     pub(crate) fn twin_out(
+         &self,
+         depth: &std::sync::Arc<crate::resource::HostTexture>,
+         twin: &std::sync::Arc<crate::resource::Twin>,
+         sub: [u32; 6],
++        layout: u32,
+     ) {
+         const UNORDERED_ACCESS: u32 = 0x8;
+         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+@@ -11186,6 +11510,9 @@ impl HostList {
+             }
+             crate::cardzones::own(self, "layer: depth textures and their twins");
+         } else {
++            if self.twin_late(depth, twin, sub, layout) {
++                return;
++            }
+             if !self.twin_copy(depth, twin, sub, false) {
+                 return;
+             }
+@@ -13797,6 +14124,9 @@ impl Meter {
+         // Of those, left out (`LARP_TWIN_KEEP`).
+         let [copies_kept, planes_kept] =
+             [0, 1].map(|i| crate::resource::TWINS_KEPT[i].swap(0, Ordering::Relaxed) as f64 / frames);
++        // Copies back left for later, made later and left out (`LARP_TWIN_LATE`).
++        let [late_left, late_made, late_out] =
++            [0, 1, 2].map(|i| crate::resource::TWINS_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+         // Copies in the card's memory (`crate::shadow::cards`).
+         let card = crate::shadow::card_stats();
+         #[cfg(feature = "diagnostics")]
+@@ -13918,16 +14248,27 @@ impl Meter {
+             tracing::info!(
+                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
+                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
+-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}",
++                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{kept}{exposure}{shadows}",
+                 making = crate::pipeline::making(),
+-                kept = if crate::resource::twin_keep() {
+-                    format!(
+-                        "; depth twins per frame (LARP_TWIN_KEEP): copies {:.1} made, {copies_kept:.1} left out; depth \
+-                         plane passes {planes:.1} made, {planes_kept:.1} left out",
+-                        twin_to_depth + twin_to_colour
+-                    )
+-                } else {
+-                    String::new()
++                shadows = crate::shadowslots::line(elapsed.as_secs_f64()),
++                exposure = crate::dlss::exposure_line(),
++                kept = {
++                    let mut kept = if crate::resource::twin_keep() {
++                        format!(
++                            "; depth twins per frame (LARP_TWIN_KEEP): copies {:.1} made, {copies_kept:.1} left out; depth \
++                             plane passes {planes:.1} made, {planes_kept:.1} left out",
++                            twin_to_depth + twin_to_colour
++                        )
++                    } else {
++                        String::new()
++                    };
++                    if crate::resource::twin_late() {
++                        kept.push_str(&format!(
++                            "; copies back left for later (LARP_TWIN_LATE) {late_left:.1}, made later {late_made:.1}, \
++                             never made {late_out:.1}"
++                        ));
++                    }
++                    kept
+                 },
+             );
+             crate::cardzones::report();
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index acb930a..cbc6a02 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -56,6 +56,8 @@ pub mod mips;
+ mod bufobj;
+ /// The title's freed view slots, held back from its pool while lists in flight can name them.
+ pub mod slotfree;
++/// Diagnostics: the title's choice of the local lights given a shadow slot, and its cap.
++pub mod shadowslots;
+ /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+ mod shows;
+ /// Diagnostics: the slots a material's texture-index table names, by what each names.
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index a309f97..77a8a90 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1229,7 +1229,9 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+         1 => Some(Barrier {
+             first: {
+                 // An aliasing barrier: no depth texture's twins are known to
+-                // hold what it does any more.
++                // hold what it does any more, and the copies into depth
++                // textures the list left for later are made ahead of it.
++                list.late_all();
+                 list.twin_forget(None);
+                 if b.first.is_null() { b.first } else { host(b.first)? }
+             },
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index cd8a508..9f2d4a8 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -413,6 +413,34 @@ pub(crate) fn twin_keep() -> bool {
+     *ON.get_or_init(|| !std::env::var("LARP_TWIN_KEEP").is_ok_and(|v| v.trim() == "0"))
+ }
+ 
++/// `LARP_TWIN_LATE=1`: a copy of a colour twin back into its depth texture
++/// (one plane, whole) is left for the first later command that names the
++/// texture, and left out where that naming ends what the texture holds
++/// (`crate::host` `LateBack`). On by default (`LARP_TWIN_LATE=0`: off). Off in diagnostics builds that
++/// capture (`LARP_CAPTURE`): the dumps read textures with no list naming
++/// them.
++pub(crate) fn twin_late() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let asked = !std::env::var("LARP_TWIN_LATE").is_ok_and(|v| v.trim() == "0");
++        #[cfg(feature = "diagnostics")]
++        let asked = asked && crate::capture::folder().is_none();
++        if asked {
++            tracing::info!(
++                "depth twins: copies of colour twins back into their depth textures wait for the first command that \
++                 names the texture, and are left out where that ends what it holds (LARP_TWIN_LATE)"
++            );
++        }
++        asked
++    })
++}
++
++/// Since the last frame-rate line (`LARP_TWIN_LATE`): copies of twins
++/// back into depth textures left for later; of those (and of earlier
++/// ones), made later; and left out.
++pub(crate) static TWINS_LATE: [std::sync::atomic::AtomicU64; 3] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++
+ /// Copies between depth textures and their colour twins, and depth plane
+ /// passes, left out by `LARP_TWIN_KEEP` since the last frame-rate line.
+ pub(crate) static TWINS_KEPT: [std::sync::atomic::AtomicU64; 2] =
+diff --git a/crates/larp-gpu/src/shadowslots.rs b/crates/larp-gpu/src/shadowslots.rs
+new file mode 100644
+index 0000000..6d95eea
+--- /dev/null
++++ b/crates/larp-gpu/src/shadowslots.rs
+@@ -0,0 +1,442 @@
++//! Diagnostics: the title's choice of which local lights get a shadow slot,
++//! logged with the frame-rate line under `LARP_CARD_TIMES`.
++//!
++//! Each frame the title's shadow manager scores the lights in view that want
++//! a shadow, sorts them and gives the first ones one of its 20 slots, at
++//! most a cap of lights (16, 12 at the lowest local shadow quality) less a
++//! few it keeps back. A light past the cap has no shadow map that frame: one
++//! just past it fades out, one further down loses it at once. A light it
++//! had last frame scores 15 % more, so the choice holds a little. After each
++//! update (`apps/larp` `hooks::local_shadows`) the slots' lights and the
++//! lights that wanted one are given to [`note`]: a light that gains or loses
++//! a slot that draws a map (a live slot, [`Slot::live`]) is a handover. A
++//! light the update turned off (state 2, past its shadow distance) still
++//! takes a slot, but the light pass finds no map in it (it may use the
++//! light's cached map), so such slots are counted apart.
++//!
++//! With `LARP_SHADOW_CHURN_TRACE` the light score is watched too: an update
++//! with more than 3 handovers starts a window of 5 updates whose changed
++//! lights are logged with their score inputs ([`after_update`]). With
++//! `LARP_SHADOW_HOLD=<ms>` (1000 when unset, 0 none) a light that got a slot ranks above the others
++//! for that long while it stays in view ([`held_score`]).
++
++use std::collections::HashMap;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// Whether the choice is watched (`LARP_CARD_TIMES` set and not 0).
++pub fn on() -> bool {
++    crate::cardzones::times()
++}
++
++/// The cap the layer sets instead of the title's (`LARP_LOCAL_SHADOW_CAP`, 1 to
++/// 20), if any. The slots are 20 and their maps are made for 20 lights, so a
++/// cap up to 20 needs no memory.
++pub fn cap() -> Option<u8> {
++    static CAP: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
++    *CAP.get_or_init(|| {
++        let value = std::env::var("LARP_LOCAL_SHADOW_CAP").ok()?;
++        match value.trim().parse::<u8>() {
++            Ok(n @ 1..=20) => Some(n),
++            _ => {
++                tracing::warn!("LARP_LOCAL_SHADOW_CAP={value}: not 1 to 20, the title's cap stays");
++                None
++            }
++        }
++    })
++}
++
++/// Whether the lights that change slots are logged (`LARP_SHADOW_CHURN_TRACE`
++/// set and not 0, with `LARP_CARD_TIMES`).
++pub fn churn_trace() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    on() && *ON.get_or_init(|| std::env::var("LARP_SHADOW_CHURN_TRACE").is_ok_and(|v| !v.is_empty() && v != "0"))
++}
++
++/// The hold when `LARP_SHADOW_HOLD` is unset, in milliseconds.
++const DEFAULT_HOLD: &str = "1000";
++
++/// The hold in milliseconds (`LARP_SHADOW_HOLD`, 1 to 60000; 1000 when unset, 0 none): a
++/// light that got a slot is ranked above the lights without one for that
++/// long while it stays in view.
++pub fn hold() -> Option<u32> {
++    static HOLD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    *HOLD.get_or_init(|| {
++        let value = std::env::var("LARP_SHADOW_HOLD").unwrap_or_else(|_| DEFAULT_HOLD.to_owned());
++        match value.trim().parse::<u32>() {
++            Ok(0) => None,
++            Ok(n @ 1..=60_000) => Some(n),
++            _ => {
++                tracing::warn!("LARP_SHADOW_HOLD={value}: not 0 to 60000 ms, no hold");
++                None
++            }
++        }
++    })
++}
++
++/// Added to a held light's score. The score is at most 10000 before the
++/// title's flag factors, so a held light ranks above every other one but
++/// the few the title marks for a much larger factor.
++const HOLD_BOOST: f32 = 20_000.0;
++
++/// A slot after the update: its light's key (0 when free), its tier and its
++/// flags (+0x240).
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct Slot {
++    pub key: u64,
++    pub tier: u8,
++    pub flags: u32,
++}
++
++impl Slot {
++    /// Whether the light pass takes its map (title+0x51CD4C0): in use, not
++    /// 0x400, and drawn (0x4) or both 0x40 and 0x2. A light turned off
++    /// (state 2) loses 0x4 in the update and keeps its slot without a map.
++    pub fn live(&self) -> bool {
++        self.key != 0 && self.flags & 1 != 0 && self.flags & 0x400 == 0 && (self.flags & 4 != 0 || self.flags & 0x42 == 0x42)
++    }
++}
++
++/// The sorted keys of the slots that are in use, or of those that are live.
++fn keys(slots: &[Slot], live: bool) -> Vec<u64> {
++    let mut k: Vec<u64> = slots.iter().filter(|s| s.key != 0 && (!live || s.live())).map(|s| s.key).collect();
++    k.sort_unstable();
++    k.dedup();
++    k
++}
++
++/// One light as the update scored it (the trace).
++#[derive(Debug, Clone, Copy, Default, PartialEq)]
++pub struct Scored {
++    /// Its key (the scene light's +0x340).
++    pub key: u64,
++    /// The score the update used (with the hold's boost) and the title's.
++    pub score: f32,
++    pub raw: f32,
++    /// Distance from the camera, screen cover (before the 1/4 power).
++    pub distance: f32,
++    pub cover: f32,
++    /// In view; in the camera's room; in last update's list and not off.
++    pub in_view: bool,
++    pub room: bool,
++    pub last: bool,
++    /// Rank among the lights in view (1 first), 0 when not in view.
++    pub rank: u16,
++    /// Its cached map's index (+0x354), -1 for none.
++    pub cache: i32,
++}
++
++/// The lights scored in the update running now.
++static SCORED: Mutex<Vec<Scored>> = Mutex::new(Vec::new());
++
++/// A light scored by the update (`apps/larp` `hooks::local_shadow_score`).
++pub fn scored(light: Scored) {
++    SCORED.lock().unwrap_or_else(|e| e.into_inner()).push(light);
++}
++
++/// The slot holders and since when they hold one (the hold).
++static HELD: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
++/// Since the last line: scores the hold raised.
++static BOOSTED: AtomicU64 = AtomicU64::new(0);
++
++/// The score the update is to use for a light: the title's, or with the
++/// hold on, the title's raised by [`HOLD_BOOST`] for a light in view that
++/// got its slot less than the hold ago.
++pub fn held_score(key: u64, in_view: bool, raw: f32) -> f32 {
++    let Some(ms) = hold() else { return raw };
++    if key == 0 || !in_view || !(raw > 0.0) {
++        return raw;
++    }
++    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
++    match held.as_ref().and_then(|h| h.get(&key)) {
++        Some(since) if since.elapsed() < Duration::from_millis(u64::from(ms)) => {
++            BOOSTED.fetch_add(1, Relaxed);
++            raw + HOLD_BOOST
++        }
++        _ => raw,
++    }
++}
++
++/// The trace's state between updates.
++struct Trace {
++    /// Slot holders after the last update (sorted), and its lights.
++    slots: Vec<u64>,
++    scored: Vec<Scored>,
++    /// Updates left to log, and the earliest start of the next window.
++    left: u8,
++    next: Option<Instant>,
++}
++
++static TRACE: Mutex<Trace> = Mutex::new(Trace { slots: Vec::new(), scored: Vec::new(), left: 0, next: None });
++
++/// Updates logged per window: the one with the handovers and the next 4.
++const WINDOW: u8 = 5;
++/// Windows start at most this often.
++const WINDOW_EVERY: Duration = Duration::from_secs(2);
++/// Lights listed on a line.
++const LISTED: usize = 8;
++
++/// Ranks the lights in view by score, highest first (ties by key, as the
++/// title sorts).
++fn rank(lights: &mut [Scored]) {
++    let mut order: Vec<usize> = (0..lights.len()).filter(|&i| lights[i].in_view).collect();
++    order.sort_by(|&a, &b| {
++        lights[b].score.partial_cmp(&lights[a].score).unwrap_or(std::cmp::Ordering::Equal).then(lights[a].key.cmp(&lights[b].key))
++    });
++    for (r, &i) in order.iter().enumerate() {
++        lights[i].rank = (r + 1).min(usize::from(u16::MAX)) as u16;
++    }
++}
++
++/// After each update (`apps/larp` `hooks::local_shadows_task`): the slots,
++/// the states of the lights in the update's list, and the camera-cut byte.
++/// Keeps the hold's holders (lights in live slots) and writes the trace's
++/// lines (lights that gain or lose a live slot).
++pub fn after_update(slots: &[Slot], states: &[(u64, u32)], cut: bool) {
++    let mut lights = std::mem::take(&mut *SCORED.lock().unwrap_or_else(|e| e.into_inner()));
++    let now = keys(slots, true);
++    if hold().is_some() {
++        let t = Instant::now();
++        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
++        let held = held.get_or_insert_with(HashMap::new);
++        held.retain(|k, _| now.binary_search(k).is_ok());
++        for &k in &now {
++            held.entry(k).or_insert(t);
++        }
++    }
++    if !churn_trace() {
++        return;
++    }
++    rank(&mut lights);
++    let mut trace = TRACE.lock().unwrap_or_else(|e| e.into_inner());
++    let gained: Vec<u64> = now.iter().copied().filter(|k| trace.slots.binary_search(k).is_err()).collect();
++    let lost: Vec<u64> = trace.slots.iter().copied().filter(|k| now.binary_search(k).is_err()).collect();
++    let t = Instant::now();
++    if trace.left == 0 && gained.len() + lost.len() > 3 && trace.next.is_none_or(|n| t >= n) {
++        trace.left = WINDOW;
++        trace.next = Some(t + WINDOW_EVERY);
++    }
++    if trace.left > 0 {
++        let line = churn_line(WINDOW - trace.left + 1, &gained, &lost, &lights, &trace.scored, slots, states, cut);
++        tracing::info!("{line}");
++        trace.left -= 1;
++    }
++    trace.slots = now;
++    trace.scored = lights;
++}
++
++/// One update's trace line: the lights that gained (+) or lost (-) a slot,
++/// at most [`LISTED`], with what the update scored for them (a lost light
++/// not scored is out of the update's lights: no longer wanting a shadow;
++/// its last score follows).
++#[allow(clippy::too_many_arguments)]
++fn churn_line(
++    nth: u8,
++    gained: &[u64],
++    lost: &[u64],
++    lights: &[Scored],
++    before: &[Scored],
++    slots: &[Slot],
++    states: &[(u64, u32)],
++    cut: bool,
++) -> String {
++    use std::fmt::Write;
++    let in_view = lights.iter().filter(|l| l.in_view).count();
++    let used = slots.iter().filter(|s| s.key != 0).count();
++    let live = slots.iter().filter(|s| s.live()).count();
++    let mut line = format!(
++        "local shadow churn (LARP_SHADOW_CHURN_TRACE) update {nth} of {WINDOW}: camera cut {}, in view {in_view}, slots {used} \
++         ({live} live), live slots {} gained, {} lost:",
++        u8::from(cut),
++        gained.len(),
++        lost.len(),
++    );
++    let changed = gained.iter().map(|&k| ('+', k)).chain(lost.iter().map(|&k| ('-', k))).take(LISTED);
++    for (sign, key) in changed {
++        let _ = write!(line, " [{sign}{key:#x}");
++        match lights.iter().find(|l| l.key == key) {
++            Some(l) => {
++                let _ = write!(
++                    line,
++                    " score {:.4}{} d {:.1} cover {:.4} view {} room {} last {} rank {} cache {}",
++                    l.raw,
++                    if l.score != l.raw { " held" } else { "" },
++                    l.distance,
++                    l.cover,
++                    u8::from(l.in_view),
++                    u8::from(l.room),
++                    u8::from(l.last),
++                    l.rank,
++                    l.cache,
++                );
++            }
++            None => line.push_str(" not scored"),
++        }
++        match slots.iter().find(|s| s.key == key) {
++            Some(s) => {
++                let _ = write!(line, " slot {} tier {}", if s.live() { "live" } else { "idle" }, s.tier);
++            }
++            None => line.push_str(" slot -"),
++        }
++        match states.iter().find(|s| s.0 == key) {
++            Some(s) => {
++                let _ = write!(line, " state {}", s.1);
++            }
++            None => line.push_str(" state -"),
++        }
++        if let Some(b) = before.iter().find(|l| l.key == key) {
++            let _ = write!(line, " (before: score {:.4} rank {})", b.raw, b.rank);
++        }
++        line.push(']');
++    }
++    line
++}
++
++/// Since the last line: updates, lights that gained a live slot, lights
++/// that lost one, live slots summed, lights wanting a shadow summed, those
++/// of them without a live slot summed, those fading summed, handovers of
++/// any slot, slots in use summed, wanting lights turned off summed.
++static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
++/// Since the last line: the most slots in use in one update, and the cap
++/// seen then.
++static MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// The keys of the lights that held a slot after the last update.
++static LAST: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
++
++/// One update's result: the slots, the lights in view that wanted a shadow
++/// (key, state: 0 on, 1 fading in, 2 off, 3 fading out), and the cap.
++pub fn note(slots: &[Slot], wanting: impl Iterator<Item = (u64, u32)>, cap: u8) {
++    let now = keys(slots, true);
++    let any = keys(slots, false);
++    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++    let changed = |now: &[u64], last: &[u64]| {
++        let gained = now.iter().filter(|k| last.binary_search(k).is_err()).count() as u64;
++        (gained, last.iter().filter(|k| now.binary_search(k).is_err()).count() as u64)
++    };
++    let (gained, lost) = changed(&now, &last.0);
++    let (any_gained, any_lost) = changed(&any, &last.1);
++    let (mut wanted, mut without, mut fading, mut off) = (0u64, 0u64, 0u64, 0u64);
++    for (key, state) in wanting {
++        wanted += 1;
++        without += u64::from(now.binary_search(&key).is_err());
++        fading += u64::from(state == 1 || state == 3);
++        off += u64::from(state == 2);
++    }
++    let c = &COUNTS;
++    for (i, n) in [1, gained, lost, now.len() as u64, wanted, without, fading, any_gained + any_lost, any.len() as u64, off]
++        .into_iter()
++        .enumerate()
++    {
++        c[i].fetch_add(n, Relaxed);
++    }
++    if MOST[0].fetch_max(now.len() as u64, Relaxed) <= now.len() as u64 {
++        MOST[1].store(u64::from(cap), Relaxed);
++    }
++    *last = (now, any);
++}
++
++/// The frame-rate line's part: handovers a second and per update, slots in
++/// use, lights in view wanting a shadow and those without a slot (empty
++/// without `LARP_CARD_TIMES` or before the first update).
++pub(crate) fn line(seconds: f64) -> String {
++    if !on() {
++        return String::new();
++    }
++    let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
++    let [most, cap] = MOST.each_ref().map(|m| m.swap(0, Relaxed));
++    if c[0] == 0 {
++        return String::new();
++    }
++    let per = |n: u64| n as f64 / c[0] as f64;
++    format!(
++        "; local shadow slots (LARP_CARD_TIMES) over {} updates: handovers of slots with a map {:.1} a second ({} gained, \
++         {} lost), of any slot {:.1} a second; slots with a map {:.1} (at most {most}, cap {cap}), any slot {:.1}; lights in view \
++         wanting a shadow {:.1}, of them without a slot with a map {:.1}, fading {:.1}, off {:.1}",
++        c[0],
++        (c[1] + c[2]) as f64 / seconds.max(1e-3),
++        c[1],
++        c[2],
++        c[7] as f64 / seconds.max(1e-3),
++        per(c[3]),
++        per(c[8]),
++        per(c[4]),
++        per(c[5]),
++        per(c[6]),
++        per(c[9]),
++    ) + &held_part(c[0])
++}
++
++/// The hold's part of the line: scores it raised per update.
++fn held_part(updates: u64) -> String {
++    let boosted = BOOSTED.swap(0, Relaxed);
++    match hold() {
++        Some(ms) => format!(
++            "; held (LARP_SHADOW_HOLD={ms}): {:.1} lights raised a update",
++            boosted as f64 / updates.max(1) as f64
++        ),
++        None => String::new(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn handovers_are_the_lights_that_gain_or_lose_a_slot_with_a_map() {
++        let _ = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
++        *LAST.lock().unwrap() = (Vec::new(), Vec::new());
++        let on = |key| Slot { key, tier: 1, flags: 5 };
++        // Turned off: in use, no 0x4.
++        let idle = |key| Slot { key, tier: 1, flags: 1 };
++        note(&[on(1), on(2), Slot::default(), idle(3)], [(1, 0), (2, 0), (3, 2), (4, 1)].into_iter(), 16);
++        note(&[on(2), on(3), on(5), idle(1)], [(2, 0), (3, 0), (5, 0), (1, 2)].into_iter(), 16);
++        let c = COUNTS.each_ref().map(|c| c.load(Relaxed));
++        // Updates 2; live gained 1, 2 then 3, 5; lost 1; live 2 + 3; wanting 4 + 4;
++        // without a live slot 3, 4 then 1; fading 1; any slot: gained 3 then 1 (5), lost
++        // none; in use 3 + 4; off 1 + 1.
++        assert_eq!(c, [2, 4, 1, 5, 8, 3, 1, 4, 7, 2]);
++    }
++
++    #[test]
++    fn a_slot_has_a_map_when_drawn_or_both_0x40_and_0x2() {
++        let s = |flags| Slot { key: 9, tier: 1, flags }.live();
++        assert!(s(0x5) && s(0x43) && !s(0x1) && !s(0x3) && !s(0x405) && !s(0x4));
++        assert!(!Slot { key: 0, tier: 1, flags: 5 }.live());
++    }
++
++    fn light(key: u64, score: f32, in_view: bool) -> Scored {
++        Scored { key, score, raw: score, distance: 10.0, cover: 0.01, in_view, ..Scored::default() }
++    }
++
++    #[test]
++    fn lights_in_view_rank_by_score_then_key() {
++        let mut l = [light(5, 1.0, true), light(3, 2.0, true), light(4, 9.0, false), light(2, 1.0, true)];
++        rank(&mut l);
++        assert_eq!(l.map(|l| l.rank), [3, 1, 0, 2]);
++    }
++
++    #[test]
++    fn a_line_lists_gained_and_lost_lights_with_their_inputs() {
++        let mut now = [light(1, 3.0, true), light(2, 1.0, true)];
++        rank(&mut now);
++        let before = [Scored { rank: 1, ..light(7, 4.0, true) }];
++        let slots = [Slot { key: 1, tier: 2, flags: 5 }, Slot::default(), Slot { key: 3, tier: 1, flags: 1 }];
++        let line = churn_line(1, &[1], &[7], &now, &before, &slots, &[(1, 0), (7, 2)], true);
++        assert!(line.contains("camera cut 1, in view 2, slots 2 (1 live), live slots 1 gained, 1 lost:"), "{line}");
++        assert!(
++            line.contains("[+0x1 score 3.0000 d 10.0 cover 0.0100 view 1 room 0 last 0 rank 1 cache 0 slot live tier 2 state 0]"),
++            "{line}"
++        );
++        assert!(line.contains("[-0x7 not scored slot - state 2 (before: score 4.0000 rank 1)]"), "{line}");
++    }
++
++    #[test]
++    fn a_line_lists_at_most_eight_lights() {
++        let gained: Vec<u64> = (1..=12).collect();
++        let line = churn_line(2, &gained, &[], &[], &[], &[], &[], false);
++        assert_eq!(line.matches('[').count(), LISTED);
++    }
++}
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 9a4930b..2d5528a 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -65,6 +65,7 @@ pub use larp_gpu::descriptor::view_slot_freeing;
+ pub use larp_gpu::heapfeed;
+ pub use larp_gpu::mips;
+ pub use larp_gpu::slotfree;
++pub use larp_gpu::shadowslots;
+ #[cfg(feature = "diagnostics")]
+ pub use larp_gpu::tableslots;
+ pub use larp_gpu::rootsize;
+-- 
+2.56.1.windows.1
+
