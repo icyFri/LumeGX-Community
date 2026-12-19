@@ -107,12 +107,17 @@ table.close a{white-space:nowrap}
       <p><code>+0x23cf683</code> is a deliberate write to address 0 from the game's watchdog thread after its frame loop stalls. At that moment larp is idle and the GPU waits on a fence the game has not signaled, so the game's own threads are blocked.</p>
       <p class="note">Card memory was full in both beta.1 logs that show the stall: present, not shown to cause it. 1.0.9-beta2 retries refused DirectStorage reads and memory commits, which may cover some of these. Next step: a beta2 log that still crashes.</p>
     </div>
+    <div class="card">
+      <h3>Panic in larp's draw code (<a href="https://github.com/gabztoo/LumeGX-RDNA1/issues/109">#109</a>)</h3>
+      <p>The render thread panicked at <code>crates/larp-gpu/src/draw.rs:2739</code>, <code>Bits::clear</code>: index 738266 into a list of 212. The process then crashed while unwinding, at <code>larp.exe+0xb8bf07</code>. The same code is in 1.0.9-beta2.</p>
+      <p class="note"><code>Bits::set</code> records a slot only after growing the list to fit it, and nothing shrinks the list, so this index should not be reachable from <code>Bits</code> alone. Cause not yet found. Card memory had been full for 34 s before it. One report so far.</p>
+    </div>
   </div>
 </section>
 
 <section id="triage">
   <h2>Triage</h2>
-  <p class="note"><b id="closeN">–</b> of the <b>93</b> open issues have a triage resolution: <b id="closeOnly">–</b> can be closed or marked duplicate, and <b id="keepN">–</b> on untested hardware stay open. "Close as" is GitHub's close reason. Only "Fixed" means the problem itself is gone.</p>
+  <p class="note"><b id="closeN">–</b> of the <b>99</b> open issues have a triage resolution: <b id="closeOnly">–</b> can be closed or marked duplicate, and <b id="keepN">–</b> on untested hardware stay open. "Close as" is GitHub's close reason. Only "Fixed" means the problem itself is gone.</p>
   <div class="conf" id="confbar"></div>
   <div class="card tw" style="padding:6px 12px"><table class="close"><thead><tr><th>Resolution</th><th>Issues</th><th>Fixed in</th><th>Reason</th><th>Close as</th></tr></thead><tbody id="closeRows"></tbody></table></div>
   <p class="note" style="margin-top:10px">Kept open: <a href="https://github.com/gabztoo/LumeGX-RDNA1/issues/105">#105</a> (melted faces). SonicRaT said it will be fixed for beta 2, but beta 2's one stability commit does not mention it. Every other open issue is a live problem on 1.0.8 or later.</p>
@@ -131,18 +136,18 @@ table.close a{white-space:nowrap}
 <footer>Snapshot: 19 December 2026.</footer>
 </main>
 <script>
-const SUMMARY={issues:101,open:93,crash_issues:80,log_bundles:39};
+const SUMMARY={issues:107,open:99,crash_issues:85,log_bundles:41};
 const KINDS=[
- {id:"gpu_lost",name:"GPU device removed",crash:"GPU device removed (0x887A0006 and variants)",issues:29,users:26,where:"Host GPU (larp's GPU submissions)",what:"Four debug-breadcrumb runs (one player, 1.0.1) stopped in four different passes: two compute dispatches, two indirect mesh draws. Page faults land at addresses no game memory covers. The GPU reads invalid addresses; no single shader.",state:"Needs LARP_D3D12_DRED=1 runs on 1.0.8 or later"},
- {id:"hang_watchdog",name:"Hang watchdog (+0x23cf683)",crash:"Write 0x0 at game +0x23cf683 (and +0x2215c35)",issues:13,users:10,where:"Game's watchdog thread",what:"0x1423CF683 is a deliberate write to address 0, called from the game's watchdog loop (0x142215A60) when a progress timestamp goes stale. Before each crash larp logs no frame for 20 s, its own threads idle, GPU queues waiting on a fence the game has not written.",state:"Cause of the freeze unknown; 7 of 10 beta.1 issues"},
- {id:"other_game",name:"Other game addresses",crash:"Other game addresses (0xc0000005 / 0x80000003)",issues:43,users:null,where:"Game code",what:"+0x2279daa (5 issues); +0x3de5030 (4, the game's script interpreter per gabztoo); +0x4da6315 (4, resource fix-up after a failed DirectStorage read per gabztoo); +0x7b5799 (3); 14 addresses seen once.",state:"Need logs plus where in the game"},
+ {id:"gpu_lost",name:"GPU device removed",crash:"GPU device removed (0x887A0006 and variants)",issues:31,users:28,where:"Host GPU (larp's GPU submissions)",what:"Four debug-breadcrumb runs (one player, 1.0.1) stopped in four different passes: two compute dispatches, two indirect mesh draws. Page faults land at addresses no game memory covers. The GPU reads invalid addresses; no single shader.",state:"Needs LARP_D3D12_DRED=1 runs on 1.0.8 or later"},
+ {id:"hang_watchdog",name:"Hang watchdog (+0x23cf683)",crash:"Write 0x0 at game +0x23cf683 (and +0x2215c35)",issues:14,users:10,where:"Game's watchdog thread",what:"0x1423CF683 is a deliberate write to address 0, called from the game's watchdog loop (0x142215A60) when a progress timestamp goes stale. Before each crash larp logs no frame for 20 s, its own threads idle, GPU queues waiting on a fence the game has not written.",state:"Cause of the freeze unknown; 8 of 15 beta.1 issues"},
+ {id:"other_game",name:"Other game addresses",crash:"Other game addresses (0xc0000005 / 0x80000003)",issues:45,users:null,where:"Game code",what:"+0x2279daa (5 issues); +0x3de5030 (4, the game's script interpreter per gabztoo); +0x4da6315 (4, resource fix-up after a failed DirectStorage read per gabztoo); +0x7b5799 (3); 15 addresses seen once. One more is in larp itself: a panic in its draw code (#109).",state:"Need logs plus where in the game"},
  {id:"watertarget",name:"WaterTarget (non-RDNA 1 GPUs)",crash:"copies back: no readback buffer (WaterTarget)",issues:8,users:7,where:"larp's copy-back path",what:"Every report is an RX 580, Vega, Intel or GTX card, outside the RDNA 1 focus. The device is already lost, the water texture has no host copy and larp stops on purpose. gabztoo found the Vega reports had no D3D12 Enhanced Barriers.",state:"Untested hardware; no card to develop fixes on"},
  {id:"amd_driver",name:"AMD driver DLL",crash:"Access violation in amdxc64.dll",issues:4,users:3,where:"AMD driver extension DLL",what:"Crashes inside AMD's driver DLL during the 1.0.8 betas and 1.0.8.",state:"Few reports; driver versions unknown"}];
 const VERS=[
  ["1.0.2",1,0,1,0,0,0],["1.0.3",6,2,0,2,3,0],["1.0.4",4,2,0,2,0,0],["1.0.5",1,0,0,0,1,0],["1.0.6",8,4,2,5,1,0],["1.0.7",8,2,1,5,0,0],
- ["1.0.8",36,15,1,15,2,2],["1.0.8-beta.1",1,1,0,0,0,1],["1.0.8-beta.2",3,0,1,1,0,0],["1.0.8-beta.3",1,0,0,1,0,0],["1.0.9-beta.1",10,1,7,1,0,0]];
+ ["1.0.8",37,16,1,15,2,2],["1.0.8-beta.1",1,1,0,0,0,1],["1.0.8-beta.2",3,0,1,1,0,0],["1.0.8-beta.3",1,0,0,1,0,0],["1.0.9-beta.1",15,2,8,3,0,0]];
 const VKEYS=["gpu_lost","hang_watchdog","other_game","watertarget","amd_driver"];
-const GPUS=[["Radeon RX 5700 XT",38],["Not stated",24],["Radeon RX 5700",9],["Radeon RX 5600 XT",9],["Radeon RX 5500 XT",9],["Radeon RX 580 2048SP",3],["Intel",3],["Radeon RX Vega",1],["Radeon RX 6600",1],["Radeon RX 580 Series",1],["Radeon RX 5600 OEM",1],["Radeon RX 5500M",1],["NVIDIA GeForce GTX 960",1]];
+const GPUS=[["Radeon RX 5700 XT",41],["Not stated",24],["Radeon RX 5700",11],["Radeon RX 5600 XT",10],["Radeon RX 5500 XT",9],["Radeon RX 580 2048SP",3],["Intel",3],["Radeon RX Vega",1],["Radeon RX 6600",1],["Radeon RX 580 Series",1],["Radeon RX 5600 OEM",1],["Radeon RX 5500M",1],["NVIDIA GeForce GTX 960",1]];
 const C=["var(--c0)","var(--c1)","var(--c2)","var(--c3)","var(--c4)"];
 const NS="http://www.w3.org/2000/svg";
 function el(tag,attrs,parent,text){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;}
@@ -185,7 +190,7 @@ const CLOSE=[
  {c:"likely",n:[9,20,38,39,40],ver:"1.0.8",why:"+0x2279daa last seen on 1.0.8-beta.2 (13 Dec); absent from all 46 issues on 1.0.8 and 1.0.9-beta.1. No fix named in the changelog: ask a reporter to confirm.",close:"Completed, after confirmation"},
  {c:"untested",n:[61,87,91,97],ver:"–",why:"Outside the RDNA 1 focus: RX 6600, RX 580 (two), GTX 960. Many players run these cards, so this is not a known incompatibility; nobody on the project has one to test or develop fixes on.",close:"Keep open, label \"untested hardware\"; help from owners of these cards welcome"},
  {c:"reporter",n:[94],ver:"–",why:"Resolved by the reporter: amd_fidelityfx_framegeneration_dx12.dll was missing after an update; a full reinstall fixes it.",close:"Completed"},
- {c:"dup",n:[31,43,64,90,92,93,99,101,106],ver:"–",why:"Same signature, +0x23cf683 (hang watchdog). Keep #3 as the tracking issue.",close:"Duplicate of #3"},
+ {c:"dup",n:[31,43,64,90,92,93,99,101,106,108],ver:"–",why:"Same signature, +0x23cf683 (hang watchdog). Keep #3 as the tracking issue.",close:"Duplicate of #3"},
  {c:"dup",n:[70,74],ver:"–",why:"Same signature, +0x3de5030 (game script interpreter).",close:"Duplicate of #7"},
  {c:"dup",n:[52,80],ver:"–",why:"Same signature, +0x7b5799.",close:"Duplicate of #23"},
  {c:"dup",n:[60],ver:"–",why:"Same signature, +0x9326b4.",close:"Duplicate of #46"},
