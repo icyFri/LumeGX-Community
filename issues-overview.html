@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LumeGX issues overview</title>
+<meta name="description" content="What the LumeGX GitHub crash reports have in common, and which code each crash comes from.">
+<style>
+:root{--bg:#f7f7f5;--panel:#fff;--fg:#1d1d1b;--muted:#6b6b66;--line:#e3e2dd;--grid:#ecebe6;
+--c0:#3b6fd4;--c1:#d9822b;--c2:#8a63c9;--c3:#2f9e7a;--c4:#c4473a;--dim:#b9b8b2}
+@media (prefers-color-scheme:dark){:root{--bg:#1a1a19;--panel:#232322;--fg:#ecebe6;--muted:#a3a29c;--line:#34342f;--grid:#2c2c29;
+--c0:#6f9bf0;--c1:#eba05a;--c2:#ab8ae0;--c3:#4fc39b;--c4:#e57465;--dim:#55544f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:32px 20px 56px;display:flex;flex-direction:column;gap:24px}
+h1{font-size:28px;font-weight:600;margin:0;letter-spacing:-.01em}
+h2{font-size:17px;font-weight:600;margin:0 0 4px}
+h3{font-size:15px;font-weight:600;margin:0 0 4px}
+.toc{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:12px;font-size:13px}
+.toc a{text-decoration:none}
+.toc a:hover{text-decoration:underline}
+section{scroll-margin-top:16px}
+.two p+p{margin-top:8px}
+p{margin:0}
+a{color:var(--c0)}
+.sub{color:var(--muted);max-width:72ch;margin-top:6px}
+.sub b{color:var(--fg)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 20px;position:relative}
+.k{font-size:13px;color:var(--muted)}
+.v{font-size:30px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.2}
+.note{font-size:13px;color:var(--muted);margin:2px 0 12px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted);margin-bottom:10px}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+svg{display:block;width:100%;height:auto;overflow:visible}
+svg text{font-size:12px;fill:var(--muted);font-family:inherit}
+svg .lbl{fill:var(--fg)}
+.tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.15);white-space:nowrap}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;min-width:720px}
+th,td{text-align:left;vertical-align:top;padding:10px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+td:first-child{font-weight:600}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.92em}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.two p+p{margin-top:8px}
+details{color:var(--muted);font-size:13px}
+summary{cursor:pointer;color:var(--fg)}
+footer{font-size:12px;color:var(--muted)}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;border:1px solid}
+.p-fixed,.p-reporter{color:var(--c3);border-color:var(--c3)}
+.p-likely{color:var(--c0);border-color:var(--c0)}
+.p-notbug{color:var(--muted);border-color:var(--muted)}
+.p-dup{color:var(--c2);border-color:var(--c2)}
+.p-untested{color:var(--c4);border-color:var(--c4)}
+.p-needinfo{color:var(--c1);border-color:var(--c1);border-style:dashed}
+.conf{display:flex;height:26px;border-radius:6px;overflow:hidden;margin:4px 0 12px;font-size:12px;font-weight:600}
+.conf div{display:flex;align-items:center;justify-content:center;color:#fff;min-width:22px}
+table.close td:nth-child(2){min-width:150px}
+table.close a{white-space:nowrap}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>LumeGX issues overview</h1>
+  <p class="sub">Snapshot of <a href="https://github.com/gabztoo/LumeGX-RDNA1/issues">gabztoo/LumeGX-RDNA1</a> issues and their attached logs, taken 19 December 2026. <b>GPU device removed</b> is the most reported crash signature. On 1.0.9-beta.1, <b id="b1w">–</b> of <b id="b1t">–</b> issues are the game's <b>hang watchdog</b>, a regression to watch.</p>
+  <nav class="toc"><a href="#summary">Summary</a><a href="#top-crashes">Top crashes</a><a href="#by-version">By version</a><a href="#signatures">Signatures</a><a href="#investigations">Investigations</a><a href="#triage">Triage</a><a href="#environment">Environment</a><a href="#methodology">Methodology</a></nav>
+</header>
+
+<section id="summary">
+  <h2>Summary</h2>
+  <div class="kpis" id="kpis"></div>
+</section>
+
+<section class="card" id="top-crashes">
+  <h2>Top crash signatures</h2>
+  <p class="note">Issues and distinct reporters per signature. Each issue counts once per signature, from its text or an attached crashes.log. +0x23cf683 and +0x2215c35 are one signature (same call stack).</p>
+  <div class="legend"><span><span class="sw" style="background:var(--c0)"></span>Issues</span><span><span class="sw" style="background:var(--c1)"></span>Distinct reporters</span></div>
+  <div id="kinds"></div>
+</section>
+
+<section class="card" id="by-version" style="position:relative">
+  <h2>Crashes by version</h2>
+  <p class="note">Crash issues per signature for each version; the number above each bar is all issues filed for it. 1.0.8 leads because it is the release most people run. Watch 1.0.9-beta.1: the hang watchdog jumps there.</p>
+  <div class="legend" id="vlegend"></div>
+  <div id="versions" style="position:relative"></div>
+</section>
+
+<section id="signatures">
+  <h2>Signature reference</h2>
+  <p class="note">Component and evidence for each signature, from disassembly of the game executable, the larp logs before each crash, and gabztoo's diagnoses in the threads.</p>
+  <div class="card tw" style="padding:6px 12px"><table><thead><tr><th>Signature</th><th>Issues</th><th>Component</th><th>Evidence</th><th>Status</th></tr></thead><tbody id="code"></tbody></table></div>
+</section>
+
+<section id="investigations">
+  <h2>Open investigations</h2>
+  <div class="two">
+    <div class="card">
+      <h3>GPU device removed</h3>
+      <p>The GPU reads addresses that no game memory backs. Each DRED run stopped in a different pass (two compute dispatches, two indirect mesh draws), so the fault is in how addresses reach the GPU (descriptors, indirect arguments, page tables), not in one shader.</p>
+      <p class="note">Next step: DRED runs (<code>LARP_D3D12_DRED=1</code>) on 1.0.8 or later. The only ones so far are from one reporter on 1.0.1.</p>
+    </div>
+    <div class="card">
+      <h3>Hang watchdog regression in 1.0.9-beta.1</h3>
+      <p><code>+0x23cf683</code> is a deliberate write to address 0 from the game's watchdog thread after its frame loop stalls. At that moment larp is idle and the GPU waits on a fence the game has not signaled, so the game's own threads are blocked.</p>
+      <p class="note">Card memory was full in both beta.1 logs that show the stall: present, not shown to cause it. 1.0.9-beta2 retries refused DirectStorage reads and memory commits, which may cover some of these. Next step: a beta2 log that still crashes.</p>
+    </div>
+  </div>
+</section>
+
+<section id="triage">
+  <h2>Triage</h2>
+  <p class="note"><b id="closeN">–</b> of the <b>93</b> open issues have a triage resolution: <b id="closeOnly">–</b> can be closed or marked duplicate, and <b id="keepN">–</b> on untested hardware stay open. "Close as" is GitHub's close reason. Only "Fixed" means the problem itself is gone.</p>
+  <div class="conf" id="confbar"></div>
+  <div class="card tw" style="padding:6px 12px"><table class="close"><thead><tr><th>Resolution</th><th>Issues</th><th>Fixed in</th><th>Reason</th><th>Close as</th></tr></thead><tbody id="closeRows"></tbody></table></div>
+  <p class="note" style="margin-top:10px">Kept open: <a href="https://github.com/gabztoo/LumeGX-RDNA1/issues/105">#105</a> (melted faces). SonicRaT said it will be fixed for beta 2, but beta 2's one stability commit does not mention it. Every other open issue is a live problem on 1.0.8 or later.</p>
+</section>
+
+<section class="card" id="environment">
+  <h2>Environment: GPUs reported</h2>
+  <p class="note">From each issue's template. LumeGX targets RDNA 1 (RX 5500, 5600, 5700), shown in color.</p>
+  <div id="gpus"></div>
+</section>
+
+<details id="methodology">
+  <summary>Methodology</summary>
+  <p style="margin-top:8px">The issues were mirrored with their comments and attachments on 19 December 2026. Crash lines come from issue titles, bodies, comments and attached crashes.log files; each issue counts once per signature. Reporters are issue authors and log posters. Versions and GPUs come from each issue's template, so issues without it count as not stated. "Likely fixed" means the signature has not appeared in any issue since a version, with no fix named in the changelog. The attached logs are not published here: this page holds only counts.</p>
+</details>
+<footer>Snapshot: 19 December 2026.</footer>
+</main>
+<script>
+const SUMMARY={issues:101,open:93,crash_issues:80,log_bundles:39};
+const KINDS=[
+ {id:"gpu_lost",name:"GPU device removed",crash:"GPU device removed (0x887A0006 and variants)",issues:29,users:26,where:"Host GPU (larp's GPU submissions)",what:"Four debug-breadcrumb runs (one player, 1.0.1) stopped in four different passes: two compute dispatches, two indirect mesh draws. Page faults land at addresses no game memory covers. The GPU reads invalid addresses; no single shader.",state:"Needs LARP_D3D12_DRED=1 runs on 1.0.8 or later"},
+ {id:"hang_watchdog",name:"Hang watchdog (+0x23cf683)",crash:"Write 0x0 at game +0x23cf683 (and +0x2215c35)",issues:13,users:10,where:"Game's watchdog thread",what:"0x1423CF683 is a deliberate write to address 0, called from the game's watchdog loop (0x142215A60) when a progress timestamp goes stale. Before each crash larp logs no frame for 20 s, its own threads idle, GPU queues waiting on a fence the game has not written.",state:"Cause of the freeze unknown; 7 of 10 beta.1 issues"},
+ {id:"other_game",name:"Other game addresses",crash:"Other game addresses (0xc0000005 / 0x80000003)",issues:43,users:null,where:"Game code",what:"+0x2279daa (5 issues); +0x3de5030 (4, the game's script interpreter per gabztoo); +0x4da6315 (4, resource fix-up after a failed DirectStorage read per gabztoo); +0x7b5799 (3); 14 addresses seen once.",state:"Need logs plus where in the game"},
+ {id:"watertarget",name:"WaterTarget (non-RDNA 1 GPUs)",crash:"copies back: no readback buffer (WaterTarget)",issues:8,users:7,where:"larp's copy-back path",what:"Every report is an RX 580, Vega, Intel or GTX card, outside the RDNA 1 focus. The device is already lost, the water texture has no host copy and larp stops on purpose. gabztoo found the Vega reports had no D3D12 Enhanced Barriers.",state:"Untested hardware; no card to develop fixes on"},
+ {id:"amd_driver",name:"AMD driver DLL",crash:"Access violation in amdxc64.dll",issues:4,users:3,where:"AMD driver extension DLL",what:"Crashes inside AMD's driver DLL during the 1.0.8 betas and 1.0.8.",state:"Few reports; driver versions unknown"}];
+const VERS=[
+ ["1.0.2",1,0,1,0,0,0],["1.0.3",6,2,0,2,3,0],["1.0.4",4,2,0,2,0,0],["1.0.5",1,0,0,0,1,0],["1.0.6",8,4,2,5,1,0],["1.0.7",8,2,1,5,0,0],
+ ["1.0.8",36,15,1,15,2,2],["1.0.8-beta.1",1,1,0,0,0,1],["1.0.8-beta.2",3,0,1,1,0,0],["1.0.8-beta.3",1,0,0,1,0,0],["1.0.9-beta.1",10,1,7,1,0,0]];
+const VKEYS=["gpu_lost","hang_watchdog","other_game","watertarget","amd_driver"];
+const GPUS=[["Radeon RX 5700 XT",38],["Not stated",24],["Radeon RX 5700",9],["Radeon RX 5600 XT",9],["Radeon RX 5500 XT",9],["Radeon RX 580 2048SP",3],["Intel",3],["Radeon RX Vega",1],["Radeon RX 6600",1],["Radeon RX 580 Series",1],["Radeon RX 5600 OEM",1],["Radeon RX 5500M",1],["NVIDIA GeForce GTX 960",1]];
+const C=["var(--c0)","var(--c1)","var(--c2)","var(--c3)","var(--c4)"];
+const NS="http://www.w3.org/2000/svg";
+function el(tag,attrs,parent,text){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;}
+function svg(host,w,h,label){host.replaceChildren();const s=el("svg",{viewBox:`0 0 ${w} ${h}`,role:"img","aria-label":label});host.appendChild(s);return s;}
+
+document.getElementById("kpis").replaceChildren(...[["Issues","issues"],["Open","open"],["With a crash signature","crash_issues"],["Log bundles","log_bundles"]].map(([k,f])=>{const d=document.createElement("div");d.className="card";const a=document.createElement("div");a.className="k";a.textContent=k;const b=document.createElement("div");b.className="v";b.textContent=SUMMARY[f];d.append(a,b);return d;}));
+const b1=VERS.find(v=>v[0]==="1.0.9-beta.1");document.getElementById("b1w").textContent=b1[3];document.getElementById("b1t").textContent=b1[1];
+
+function drawKinds(){const host=document.getElementById("kinds");const W=Math.max(320,host.clientWidth),rowH=46,lab=Math.min(220,W*.42),H=KINDS.length*rowH+4;
+ const s=svg(host,W,H,"Issues and distinct players per crash kind");const max=Math.max(...KINDS.map(k=>k.issues));const sc=v=>v/max*(W-lab-40);
+ KINDS.forEach((k,i)=>{const y=i*rowH+4;el("text",{x:0,y:y+16,class:"lbl"},s,k.name);
+  el("rect",{x:lab,y:y+4,width:sc(k.issues),height:14,rx:2,fill:C[0]},s);el("text",{x:lab+sc(k.issues)+6,y:y+15},s,k.issues);
+  if(k.users!=null){el("rect",{x:lab,y:y+22,width:sc(k.users),height:14,rx:2,fill:C[1]},s);el("text",{x:lab+sc(k.users)+6,y:y+33},s,k.users);}});}
+
+const names=Object.fromEntries(KINDS.map(k=>[k.id,k.name]));
+document.getElementById("vlegend").replaceChildren(...VKEYS.map((k,i)=>{const s=document.createElement("span");const w=document.createElement("span");w.className="sw";w.style.background=C[i];s.append(w,names[k]);return s;}));
+function drawVersions(){const host=document.getElementById("versions");const W=Math.max(340,host.clientWidth),H=280,m={t:20,r:6,b:70,l:30};
+ const s=svg(host,W,H,"Crash kinds per LumeGX version, stacked bars");const tip=document.createElement("div");tip.className="tip";tip.hidden=true;host.appendChild(tip);
+ const top=Math.ceil(Math.max(...VERS.map(v=>Math.max(v[1],v.slice(2).reduce((a,b)=>a+b,0))))/10)*10;
+ const y=v=>m.t+(H-m.t-m.b)*(1-v/top);const bw=(W-m.l-m.r)/VERS.length;
+ for(let t=0;t<=top;t+=10){el("line",{x1:m.l,x2:W-m.r,y1:y(t),y2:y(t),stroke:"var(--grid)"},s);el("text",{x:m.l-6,y:y(t)+4,"text-anchor":"end"},s,t);}
+ VERS.forEach((v,i)=>{const x=m.l+i*bw+bw*.15,w=bw*.7;let acc=0;
+  VKEYS.forEach((k,j)=>{const n=v[j+2];if(!n)return;const r=el("rect",{x,y:y(acc+n),width:w,height:y(acc)-y(acc+n),fill:C[j]},s);acc+=n;
+   r.addEventListener("mousemove",e=>{const b=host.getBoundingClientRect();tip.hidden=false;tip.textContent=`${v[0]}: ${names[k]} ${n}`;tip.style.left=Math.max(0,Math.min(e.clientX-b.left+10,b.width-240))+"px";tip.style.top=(e.clientY-b.top-34)+"px";});
+   r.addEventListener("mouseleave",()=>tip.hidden=true);});
+  el("text",{x:x+w/2,y:y(Math.max(acc,v[1]))-5,"text-anchor":"middle",class:"lbl"},s,v[1]);
+  el("text",{x:x+w/2,y:H-m.b+14,"text-anchor":"end",transform:`rotate(-35 ${x+w/2} ${H-m.b+14})`},s,v[0]);});
+ el("line",{x1:m.l,x2:W-m.r,y1:y(0),y2:y(0),stroke:"var(--muted)"},s);}
+
+document.getElementById("code").replaceChildren(...KINDS.map(k=>{const tr=document.createElement("tr");[[k.crash],[k.issues,"n"],[k.where],[k.what],[k.state]].forEach(([t,c])=>{const td=document.createElement("td");if(c)td.className=c;td.textContent=t;tr.appendChild(td);});return tr;}));
+
+function drawGpus(){const host=document.getElementById("gpus");const W=Math.max(320,host.clientWidth),rowH=24,lab=Math.min(190,W*.45),H=GPUS.length*rowH+4;
+ const s=svg(host,W,H,"Issues per graphics card");const max=GPUS[0][1];const sc=v=>v/max*(W-lab-36);const rdna1=/RX 5[5-7]00/;
+ GPUS.forEach(([g,n],i)=>{const y=i*rowH;el("text",{x:0,y:y+15,class:"lbl"},s,g);el("rect",{x:lab,y:y+5,width:sc(n),height:13,rx:2,fill:rdna1.test(g)?C[0]:"var(--dim)"},s);el("text",{x:lab+sc(n)+6,y:y+16},s,n);});}
+
+const CLOSE=[
+ {c:"fixed",n:[11],ver:"1.0.7",why:"Changelog names #11: the mirror stencil prepass read unbacked memory and is now skipped on RDNA 1. The shader's root cause is still open.",close:"Completed"},
+ {c:"fixed",n:[6],ver:"1.0.7",why:"Changelog names #6: the card sat 40 s over its memory budget (full textures, 1440p) before the removal. The launcher now defaults 8 GB cards to textures one level down.",close:"Completed"},
+ {c:"fixed",n:[14],ver:"1.0.7",why:"Changelog names #14: a damaged levels.rpf on the reporter's PC; failed reads now name the file. Same signature recurred on 1.0.8 in #100, which stays open.",close:"Completed"},
+ {c:"likely",n:[9,20,38,39,40],ver:"1.0.8",why:"+0x2279daa last seen on 1.0.8-beta.2 (13 Dec); absent from all 46 issues on 1.0.8 and 1.0.9-beta.1. No fix named in the changelog: ask a reporter to confirm.",close:"Completed, after confirmation"},
+ {c:"untested",n:[61,87,91,97],ver:"–",why:"Outside the RDNA 1 focus: RX 6600, RX 580 (two), GTX 960. Many players run these cards, so this is not a known incompatibility; nobody on the project has one to test or develop fixes on.",close:"Keep open, label \"untested hardware\"; help from owners of these cards welcome"},
+ {c:"reporter",n:[94],ver:"–",why:"Resolved by the reporter: amd_fidelityfx_framegeneration_dx12.dll was missing after an update; a full reinstall fixes it.",close:"Completed"},
+ {c:"dup",n:[31,43,64,90,92,93,99,101,106],ver:"–",why:"Same signature, +0x23cf683 (hang watchdog). Keep #3 as the tracking issue.",close:"Duplicate of #3"},
+ {c:"dup",n:[70,74],ver:"–",why:"Same signature, +0x3de5030 (game script interpreter).",close:"Duplicate of #7"},
+ {c:"dup",n:[52,80],ver:"–",why:"Same signature, +0x7b5799.",close:"Duplicate of #23"},
+ {c:"dup",n:[60],ver:"–",why:"Same signature, +0x9326b4.",close:"Duplicate of #46"},
+ {c:"dup",n:[102],ver:"–",why:"Same signature, +0x1330a44.",close:"Duplicate of #51"},
+ {c:"notbug",n:[13,28,30,34],ver:"–",why:"Test feedback, frame-rate reports and an offer to help. Move to GitHub Discussions or Discord.",close:"Not planned"},
+ {c:"needinfo",n:[12,21,26,29,32],ver:"–",why:"GPU device removed on 1.0.4 to 1.0.7. A DRED run was requested on 12 Dec with no reply. Reopen with a 1.0.8 or later log.",close:"Not planned (needs info)"}];
+const CONF={fixed:["Fixed","var(--c3)"],reporter:["Resolved by reporter","var(--c3)"],likely:["Likely fixed","var(--c0)"],dup:["Duplicate","var(--c2)"],notbug:["Not a bug","var(--dim)"],needinfo:["Needs info","var(--c1)"],untested:["Untested hardware","var(--c4)"]};
+(function(){
+ const total=CLOSE.reduce((a,r)=>a+r.n.length,0);document.getElementById("closeN").textContent=total;const keep=CLOSE.filter(r=>r.c==="untested").reduce((a,r)=>a+r.n.length,0);document.getElementById("keepN").textContent=keep;document.getElementById("closeOnly").textContent=total-keep;
+ const by={};CLOSE.forEach(r=>by[r.c]=(by[r.c]||0)+r.n.length);
+ document.getElementById("confbar").replaceChildren(...Object.keys(CONF).filter(k=>by[k]).map(k=>{const d=document.createElement("div");d.style.flex=by[k];d.style.background=CONF[k][1];d.title=`${CONF[k][0]}: ${by[k]}`;d.textContent=by[k];return d;}));
+ const lg=document.createElement("div");lg.className="legend";lg.append(...Object.keys(CONF).filter(k=>by[k]).map(k=>{const s=document.createElement("span");const w=document.createElement("span");w.className="sw";w.style.background=CONF[k][1];s.append(w,`${CONF[k][0]} (${by[k]})`);return s;}));
+ document.getElementById("confbar").after(lg);
+ document.getElementById("closeRows").replaceChildren(...CLOSE.map(r=>{const tr=document.createElement("tr");
+  const g=document.createElement("td");const p=document.createElement("span");p.className="pill p-"+r.c;p.textContent=CONF[r.c][0];g.append(p);
+  const n=document.createElement("td");r.n.forEach((x,i)=>{const a=document.createElement("a");a.href=`https://github.com/gabztoo/LumeGX-RDNA1/issues/${x}`;a.textContent="#"+x;n.append(a);if(i<r.n.length-1)n.append(", ");});
+  const v=document.createElement("td");v.textContent=r.ver;
+  const w=document.createElement("td");w.textContent=r.why;
+  const c=document.createElement("td");c.textContent=r.close;
+  tr.append(g,n,v,w,c);return tr;}));
+})();
+
+function drawAll(){drawKinds();drawVersions();drawGpus();}
+drawAll();let rt;addEventListener("resize",()=>{clearTimeout(rt);rt=setTimeout(drawAll,120);});
+</script>
+</body>
+</html>
